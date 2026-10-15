@@ -1,0 +1,37 @@
+#ifndef PROTEAS_STC_STAGEANALYSIS_H
+#define PROTEAS_STC_STAGEANALYSIS_H
+
+#include "PragmaProteas.h"
+
+#include "clang/AST/Decl.h"
+#include "clang/AST/Stmt.h"
+#include "clang/Basic/SourceManager.h"
+
+#include <string>
+#include <vector>
+
+enum class StageType { Sequential, Parallel };
+
+struct Stage {
+  StageType type;
+  std::vector<clang::Stmt *> stmts;
+};
+
+struct ProteasLoop {
+  std::vector<Stage> stages;
+  std::string numThreads;
+  std::string chunkSize;
+  std::vector<std::string> sharedNames;
+  std::vector<std::string> privateNames;
+
+  // nullptr if var is not found
+  std::vector<clang::VarDecl *> sharedVars;
+  std::vector<clang::VarDecl *> privateVars;
+};
+
+ProteasLoop analyzeLoop(clang::WhileStmt *loop,
+                        const std::vector<ProteasPragma> &loopPragmas,
+                        const std::vector<ProteasPragma> &pragmas,
+                        clang::SourceManager &sm);
+
+#endif
