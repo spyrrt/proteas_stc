@@ -20,4 +20,9 @@ std::string generateSetupDecls(const ProteasLoop &info, int loopId);
 
 std::string generateSetupCode(const ProteasLoop &info, int loopId);
 
+std::string stmtLines(const std::vector<clang::Stmt *> &stmts, size_t first,
+                      const std::string &indent, const ProteasLoop &info,
+                      const std::string &privateAccess,
+                      clang::ASTContext &context);
+
 #endif

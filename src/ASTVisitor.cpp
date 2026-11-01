@@ -3,10 +3,14 @@
 #include "StageAnalysis.h"
 
 #include "clang/AST/ASTContext.h"
+#include "clang/AST/Decl.h"
+#include "clang/AST/Stmt.h"
 #include "clang/Basic/SourceLocation.h"
 #include "clang/Basic/SourceManager.h"
+#include "clang/Lex/Lexer.h"
 #include "llvm/Support/raw_ostream.h"
 
+#include <algorithm>
 #include <string>
 
 using namespace clang;
@@ -33,6 +37,21 @@ static bool allVarsFound(const std::vector<std::string> &names,
   return found;
 }
 
+static bool notBoth(const std::vector<std::string> &sharedNames,
+                    const std::vector<std::string> &privateNames,
+                    const std::string &where) {
+  bool ok = true;
+  for (const std::string &name : sharedNames) {
+    if (std::find(privateNames.begin(), privateNames.end(), name) !=
+        privateNames.end()) {
+      llvm::errs() << where << ": error: '" << name
+                   << "' is both shared and private\n";
+      ok = false;
+    }
+  }
+  return ok;
+}
+
 bool ProteasASTVisitor::VisitFunctionDecl(FunctionDecl *func) {
   currentFunction = func;
   return true;
@@ -44,58 +63,211 @@ bool ProteasASTVisitor::VisitWhileStmt(WhileStmt *loop) {
     return true;
 
   SourceManager &sm = theRewriter.getSourceMgr();
+
+  for (size_t i = 0; i < pragmas.size(); i++) {
+    if (!sm.isBeforeInTranslationUnit(pragmas[i].loc, loopPragmas[0].loc) &&
+        sm.isBeforeInTranslationUnit(pragmas[i].loc, loop->getEndLoc()))
+      usedPragmas.insert(i);
+  }
+
+  foundLoops.push_back({loop, currentFunction, loopPragmas});
+  return true;
+}
+
+void ProteasASTVisitor::transformLoops() {
+  const std::vector<std::string> techniques = {
+      "pipelite", "static", "pipelight", "lbpp", "psdswp", "urts"};
+
+  SourceManager &sm = theRewriter.getSourceMgr();
+  for (const FoundLoop &found : foundLoops) {
+    const std::string &technique = found.loopPragmas[0].technique;
+    if (std::find(techniques.begin(), techniques.end(), technique) ==
+        techniques.end()) {
+      SourceLocation loc = found.loop->getBeginLoc();
+      llvm::errs() << sm.getFilename(loc) << ":"
+                   << sm.getSpellingLineNumber(loc)
+                   << ": warning: unknown technique '" << technique
+                   << "', loop left unchanged\n";
+    }
+  }
+
+  for (const std::string &technique : techniques) {
+    for (const FoundLoop &found : foundLoops) {
+      if (found.loopPragmas[0].technique == technique) {
+        transformLoop(found);
+        loopId++;
+      }
+    }
+  }
+}
+
+void ProteasASTVisitor::transformLoop(const FoundLoop &found) {
+  WhileStmt *loop = found.loop;
+  const std::vector<ProteasPragma> &loopPragmas = found.loopPragmas;
+  SourceManager &sm = theRewriter.getSourceMgr();
+
   SourceLocation loopStart = loop->getBeginLoc();
   std::string where = sm.getFilename(loopStart).str() + ":" +
                       std::to_string(sm.getSpellingLineNumber(loopStart));
+
+  FunctionDecl *function = found.function;
+  auto *functionBody = cast<CompoundStmt>(function->getBody());
+  if (std::find(functionBody->body_begin(), functionBody->body_end(), loop) ==
+      functionBody->body_end()) {
+    llvm::errs() << where
+                 << ": error: the loop must be directly in the function body\n";
+    return;
+  }
+
+  CharSourceRange loopRange =
+      CharSourceRange::getTokenRange(loopPragmas[0].loc, loop->getEndLoc());
+  loopCode[loop] =
+      "\t" +
+      Lexer::getSourceText(loopRange, sm, theRewriter.getLangOpts()).str() +
+      "\n";
 
   if (loopPragmas[0].technique != "lbpp") {
     llvm::errs() << where << ": warning: technique '"
                  << loopPragmas[0].technique
                  << "' is not supported, loop left unchanged\n";
-    return true;
+    return;
   }
 
   ProteasLoop info = analyzeLoop(loop, loopPragmas, pragmas, sm);
 
   bool sharedOK = allVarsFound(info.sharedNames, info.sharedVars, where);
   bool privateOK = allVarsFound(info.privateNames, info.privateVars, where);
+  bool bothOK = notBoth(info.sharedNames, info.privateNames, where);
   bool threadsOK = clauseGiven(info.numThreads, "num_threads", where);
   bool chunkOK = clauseGiven(info.chunkSize, "chunk_size", where);
   bool bodyOK = isa<CompoundStmt>(loop->getBody());
   if (!bodyOK)
     llvm::errs() << where << ": error: the loop body must be a { } block\n";
-  if (!sharedOK || !privateOK || !threadsOK || !chunkOK || !bodyOK)
-    return true;
+  if (!sharedOK || !privateOK || !bothOK || !threadsOK || !chunkOK || !bodyOK)
+    return;
 
-  loopCount++;
-  if (loopCount == 1) {
-    SourceLocation fileStart = sm.getLocForStartOfFile(sm.getMainFileID());
-    theRewriter.InsertText(
-        fileStart,
-        "#ifdef PROTEAS_CPU_AFFINITIES\n"
-        "#ifndef __cplusplus\n"
-        "#define _GNU_SOURCE\n"
-        "#include <sched.h>\n"
-        "#endif\n"
-        "#endif\n\n"
-        "#include <stdlib.h>\n#include <proteas_rts.h>\n#include <lbpp.h>\n\n",
-        true, true);
+  ASTContext &context = function->getASTContext();
+  codeBefore[function] += generateDataStructs(info, loopId, context) +
+                          generateFunc(info, loopId, context) +
+                          generateChunkedFunc(info, loopId, context);
+  setupDecls[function] += generateSetupDecls(info, loopId);
+  loopCode[loop] = generateSetupCode(info, loopId);
+}
+
+std::string ProteasASTVisitor::printFunction(FunctionDecl *func,
+                                             ASTContext &context) {
+  SourceManager &sm = theRewriter.getSourceMgr();
+  auto *body = cast<CompoundStmt>(func->getBody());
+
+  CharSourceRange headerRange =
+      CharSourceRange::getCharRange(func->getBeginLoc(), body->getLBracLoc());
+  std::string code =
+      Lexer::getSourceText(headerRange, sm, theRewriter.getLangOpts())
+          .rtrim()
+          .str() +
+      "\n{\n";
+  if (setupDecls.count(func))
+    code += setupDecls[func] + "\n";
+
+  ProteasLoop noRenames;
+  std::vector<std::string> parts;
+  std::vector<Stmt *> group;
+  for (Stmt *stmt : body->body()) {
+    auto *loop = dyn_cast<WhileStmt>(stmt);
+    if (loop && loopCode.count(loop)) {
+      if (!group.empty())
+        parts.push_back(stmtLines(group, 0, "\t", noRenames, "", context));
+      group.clear();
+      parts.push_back(loopCode[loop]);
+    } else {
+      group.push_back(stmt);
+    }
   }
+  if (!group.empty())
+    parts.push_back(stmtLines(group, 0, "\t", noRenames, "", context));
 
-  ASTContext &context = currentFunction->getASTContext();
-  std::string code = generateDataStructs(info, loopCount, context) +
-                     generateFunc(info, loopCount, context) +
-                     generateChunkedFunc(info, loopCount, context);
-  theRewriter.InsertText(currentFunction->getBeginLoc(), code, true, true);
+  for (size_t i = 0; i < parts.size(); i++) {
+    if (i > 0)
+      code += "\n";
+    code += parts[i];
+  }
+  return code + "}\n";
+}
 
-  auto *body = cast<CompoundStmt>(currentFunction->getBody());
-  SourceLocation afterBrace = body->getLBracLoc().getLocWithOffset(1);
-  theRewriter.InsertText(afterBrace, generateSetupDecls(info, loopCount), true,
-                         false);
-  SourceRange loopRange(loopPragmas[0].loc, loop->getEndLoc());
-  theRewriter.ReplaceText(loopRange, generateSetupCode(info, loopCount));
+std::string ProteasASTVisitor::printFile(ASTContext &context) {
+  SourceManager &sm = theRewriter.getSourceMgr();
+  const LangOptions &langOpts = theRewriter.getLangOpts();
+  std::string code;
 
-  return true;
+  if (!codeBefore.empty()) {
+    code += "#ifdef PROTEAS_CPU_AFFINITIES\n"
+            "#ifndef __cplusplus\n"
+            "#define _GNU_SOURCE\n"
+            "#include <sched.h>\n"
+            "#endif\n"
+            "#endif\n\n"
+            "#include <time.h>\n"
+            "#include <sys/time.h>\n"
+            "#include <stdio.h>\n"
+            "#include <stdlib.h>\n"
+            "#include <unistd.h>\n";
+    for (const std::string &header :
+         {"#include <proteas_rts.h>", "#include <lbpp.h>"}) {
+      if (std::find(includes.begin(), includes.end(), header) == includes.end())
+        code += header + std::string("\n");
+    }
+  }
+  for (const std::string &include : includes)
+    code += include + "\n";
+
+  std::vector<std::string> parts;
+  bool lastWasDecl = false;
+  SourceLocation lastBegin, lastEnd;
+  size_t nextDefine = 0;
+  for (Decl *decl : context.getTranslationUnitDecl()->decls()) {
+    SourceLocation begin = sm.getExpansionLoc(decl->getBeginLoc());
+    if (decl->isImplicit() || !sm.isWrittenInMainFile(begin))
+      continue;
+
+    while (nextDefine < defines.size() &&
+           sm.isBeforeInTranslationUnit(defines[nextDefine].loc, begin)) {
+      parts.push_back(defines[nextDefine].text + "\n");
+      nextDefine++;
+      lastWasDecl = false;
+    }
+
+    auto *func = dyn_cast<FunctionDecl>(decl);
+    if (func && func->doesThisDeclarationHaveABody()) {
+      parts.push_back(codeBefore[func] + printFunction(func, context));
+      lastWasDecl = false;
+      continue;
+    }
+
+    SourceLocation end = sm.getExpansionLoc(decl->getEndLoc());
+    bool overlaps =
+        lastWasDecl && !sm.isBeforeInTranslationUnit(lastEnd, begin);
+    if (overlaps) {
+      if (sm.isBeforeInTranslationUnit(lastBegin, begin))
+        begin = lastBegin;
+      if (sm.isBeforeInTranslationUnit(end, lastEnd))
+        end = lastEnd;
+    }
+    CharSourceRange range = CharSourceRange::getTokenRange(begin, end);
+    std::string text = Lexer::getSourceText(range, sm, langOpts).str() + ";\n";
+    if (overlaps)
+      parts.back() = text;
+    else
+      parts.push_back(text);
+    lastWasDecl = true;
+    lastBegin = begin;
+    lastEnd = end;
+  }
+  for (; nextDefine < defines.size(); nextDefine++)
+    parts.push_back(defines[nextDefine].text + "\n");
+
+  for (size_t i = 0; i < parts.size(); i++)
+    code += "\n" + parts[i];
+  return code;
 }
 
 std::vector<ProteasPragma> ProteasASTVisitor::pragmasAbove(SourceLocation loc) {
@@ -117,4 +289,16 @@ std::vector<ProteasPragma> ProteasASTVisitor::pragmasAbove(SourceLocation loc) {
     }
   }
   return result;
+}
+
+void ProteasASTVisitor::warnUnusedPragmas() {
+  SourceManager &sm = theRewriter.getSourceMgr();
+  for (size_t i = 0; i < pragmas.size(); i++) {
+    if (usedPragmas.count(i))
+      continue;
+    SourceLocation loc = pragmas[i].loc;
+    llvm::errs() << sm.getFilename(loc) << ":" << sm.getSpellingLineNumber(loc)
+                 << ": warning: no while loop found after the pragma, "
+                    "pragma ignored\n";
+  }
 }

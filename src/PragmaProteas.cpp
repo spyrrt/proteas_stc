@@ -1,8 +1,19 @@
 #include "PragmaProteas.h"
 
+#include "clang/Basic/SourceLocation.h"
+#include "clang/Basic/SourceManager.h"
+#include "clang/Basic/TokenKinds.h"
 #include "clang/Lex/Preprocessor.h"
+#include "llvm/Support/raw_ostream.h"
 
 using namespace clang;
+
+static bool knownClause(const std::string &technique, const std::string &name) {
+  if (technique != "lbpp")
+    return true;
+  return name == "num_threads" || name == "chunk_size" || name == "shared" ||
+         name == "private" || name == "sequential" || name == "parallel";
+}
 
 void ProteasPragmaHandler::HandlePragma(Preprocessor &pp,
                                         PragmaIntroducer introducer,
@@ -21,16 +32,33 @@ void ProteasPragmaHandler::HandlePragma(Preprocessor &pp,
   while (token.isNot(tok::eod)) {
     ProteasClause clause;
     clause.name = pp.getSpelling(token);
+    if (!knownClause(pragma.technique, clause.name)) {
+      SourceManager &sm = pp.getSourceManager();
+      SourceLocation loc = token.getLocation();
+      llvm::errs() << sm.getFilename(loc) << ":"
+                   << sm.getSpellingLineNumber(loc)
+                   << ": warning: unknown clause '" << clause.name
+                   << "', ignored\n";
+    }
     pp.LexUnexpandedToken(token);
 
     if (token.is(tok::l_paren)) {
       pp.LexUnexpandedToken(token);
       std::string arg;
-      while (token.isNot(tok::r_paren) && token.isNot(tok::eod)) {
-        if (token.is(tok::comma)) {
+      int depth = 0;
+      while (token.isNot(tok::eod)) {
+        if (token.is(tok::r_paren) && depth == 0)
+          break;
+        if (token.is(tok::comma) && depth == 0) {
           clause.args.push_back(arg);
           arg.clear();
         } else {
+          if (token.is(tok::l_paren))
+            depth++;
+          if (token.is(tok::r_paren))
+            depth--;
+          if (token.hasLeadingSpace() && !arg.empty())
+            arg += " ";
           arg += pp.getSpelling(token);
         }
         pp.LexUnexpandedToken(token);

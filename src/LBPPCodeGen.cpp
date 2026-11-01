@@ -1,4 +1,5 @@
 #include "LBPPCodeGen.h"
+#include "StageAnalysis.h"
 
 #include "clang/AST/Expr.h"
 #include "clang/AST/RecursiveASTVisitor.h"
@@ -6,6 +7,7 @@
 #include "clang/Rewrite/Core/Rewriter.h"
 #include "llvm/Support/raw_ostream.h"
 
+#include <cstddef>
 #include <set>
 
 using namespace clang;
@@ -40,7 +42,13 @@ static std::string declare(QualType type, const std::string &name,
   std::string result;
   llvm::raw_string_ostream os(result);
   type.print(os, policy, name);
-  return os.str();
+  std::string text = os.str();
+  size_t pos = 0;
+  while ((pos = text.find("*const", pos)) != std::string::npos) {
+    text.replace(pos, 6, "* const");
+    pos += 7;
+  }
+  return text;
 }
 
 std::string generateDataStructs(const ProteasLoop &info, int loopId,
@@ -112,18 +120,81 @@ static bool needsSemicolon(Stmt *stmt) {
          isa<BreakStmt>(stmt) || isa<ContinueStmt>(stmt) || isa<GotoStmt>(stmt);
 }
 
-static std::string stmtLines(const std::vector<Stmt *> &stmts, size_t first,
-                             const std::string &indent, const ProteasLoop &info,
+static bool isBlock(Stmt *stmt) {
+  return isa<IfStmt>(stmt) || isa<SwitchStmt>(stmt) || isa<SwitchCase>(stmt) ||
+         isa<CompoundStmt>(stmt);
+}
+
+static std::string printStmt(Stmt *stmt, const std::string &indent,
+                             const ProteasLoop &info,
                              const std::string &privateAccess,
-                             ASTContext &context) {
+                             ASTContext &context);
+
+std::string stmtLines(const std::vector<Stmt *> &stmts, size_t first,
+                      const std::string &indent, const ProteasLoop &info,
+                      const std::string &privateAccess, ASTContext &context) {
   std::string code;
   for (size_t i = first; i < stmts.size(); i++) {
-    code += indent + rewriteStmt(stmts[i], info, privateAccess, context);
-    if (needsSemicolon(stmts[i]))
-      code += ";";
-    code += "\n";
+    if (i > first && (isBlock(stmts[i - 1]) || isBlock(stmts[i])))
+      code += "\n";
+    code += printStmt(stmts[i], indent, info, privateAccess, context);
   }
   return code;
+}
+
+static std::string printBlock(Stmt *body, const std::string &indent,
+                              const ProteasLoop &info,
+                              const std::string &privateAccess,
+                              ASTContext &context) {
+  std::string code = indent + "{\n";
+  if (auto *compound = dyn_cast<CompoundStmt>(body)) {
+    std::vector<Stmt *> stmts(compound->body_begin(), compound->body_end());
+    code += stmtLines(stmts, 0, indent + "\t", info, privateAccess, context);
+  } else {
+    code += printStmt(body, indent + "\t", info, privateAccess, context);
+  }
+  code += indent + "}\n";
+  return code;
+}
+
+static std::string printStmt(Stmt *stmt, const std::string &indent,
+                             const ProteasLoop &info,
+                             const std::string &privateAccess,
+                             ASTContext &context) {
+  if (auto *ifStmt = dyn_cast<IfStmt>(stmt)) {
+    std::string code =
+        indent + "if (" +
+        rewriteStmt(ifStmt->getCond(), info, privateAccess, context) + ") \n" +
+        printBlock(ifStmt->getThen(), indent, info, privateAccess, context);
+    if (ifStmt->getElse())
+      code +=
+          indent + "else \n" +
+          printBlock(ifStmt->getElse(), indent, info, privateAccess, context);
+    return code;
+  }
+  if (auto *switchStmt = dyn_cast<SwitchStmt>(stmt))
+    return indent + "switch (" +
+           rewriteStmt(switchStmt->getCond(), info, privateAccess, context) +
+           ") \n" +
+           printBlock(switchStmt->getBody(), indent, info, privateAccess,
+                      context);
+  if (auto *caseStmt = dyn_cast<CaseStmt>(stmt))
+    return indent + "case " +
+           rewriteStmt(caseStmt->getLHS(), info, privateAccess, context) +
+           ": \n" +
+           printBlock(caseStmt->getSubStmt(), indent, info, privateAccess,
+                      context);
+  if (auto *defaultStmt = dyn_cast<DefaultStmt>(stmt))
+    return indent + "default: \n" +
+           printBlock(defaultStmt->getSubStmt(), indent, info, privateAccess,
+                      context);
+  if (isa<CompoundStmt>(stmt))
+    return printBlock(stmt, indent, info, privateAccess, context);
+
+  std::string code = indent + rewriteStmt(stmt, info, privateAccess, context);
+  if (needsSemicolon(stmt))
+    code += ";";
+  return code + "\n";
 }
 
 std::string generateFunc(const ProteasLoop &info, int loopId,
@@ -164,6 +235,8 @@ std::string generateFunc(const ProteasLoop &info, int loopId,
     const Stage &stage = info.stages[i];
     bool sequential = stage.type == StageType::Sequential;
     std::string id = std::to_string(token);
+    if (i > 1)
+      code += "\n";
 
     if (sequential)
       code += "\t\t\tlbpp_token_synchronization_acquire(&lbpp->ts, lbpp, " +
@@ -174,7 +247,6 @@ std::string generateFunc(const ProteasLoop &info, int loopId,
           "\t\t\tlbpp_token_synchronization_release(&lbpp->ts, " + id + ");\n";
       token++;
     }
-    code += "\n";
   }
   code += "\t\t}\n\t}\n\n";
   code += "\tfree(pd);\n}\n\n";
@@ -236,6 +308,8 @@ std::string generateChunkedFunc(const ProteasLoop &info, int loopId,
     const Stage &stage = info.stages[i];
     bool sequential = stage.type == StageType::Sequential;
     std::string id = std::to_string(token);
+    if (i > 1)
+      code += "\n";
 
     if (sequential)
       code += "\t\t\tlbpp_token_synchronization_acquire(&lbpp->ts, lbpp, " +
@@ -243,10 +317,10 @@ std::string generateChunkedFunc(const ProteasLoop &info, int loopId,
     code += "\t\t\tfor (c = 0; c < chunk_size; c++)\n"
             "\t\t\t{\n";
     code += stmtLines(stage.stmts, 0, "\t\t\t\t", info, "pd[c].", context);
-    code += "\t\t\t}\n\n";
+    code += "\t\t\t}\n";
     if (sequential) {
-      code += "\t\t\tlbpp_token_synchronization_release(&lbpp->ts, " + id +
-              ");\n\n";
+      code += "\n\t\t\tlbpp_token_synchronization_release(&lbpp->ts, " + id +
+              ");\n";
       token++;
     }
   }
@@ -261,8 +335,7 @@ std::string generateSetupDecls(const ProteasLoop &info, int loopId) {
   std::string prefix = loopName(loopId);
   std::string code;
 
-  code += "\n"
-          "#ifdef PROTEAS_CPU_AFFINITIES\n"
+  code += "#ifdef PROTEAS_CPU_AFFINITIES\n"
           "\tcpu_set_t " +
           prefix +
           "_cpuset;\n"
@@ -321,7 +394,7 @@ std::string generateSetupCode(const ProteasLoop &info, int loopId) {
           "\tproteas_rts_run_threads();\n"
           "\tproteas_rts_join_threads();\n\n"
           "\tlbpp_release_memory(&" +
-          prefix + "_lbpp);";
+          prefix + "_lbpp);\n";
 
   return code;
 }
