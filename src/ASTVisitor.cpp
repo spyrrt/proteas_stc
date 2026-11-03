@@ -1,6 +1,8 @@
 #include "ASTVisitor.h"
+#include "CodeGen.h"
 #include "LBPPCodeGen.h"
 #include "StageAnalysis.h"
+#include "StaticCodeGen.h"
 
 #include "clang/AST/ASTContext.h"
 #include "clang/AST/Decl.h"
@@ -126,7 +128,8 @@ void ProteasASTVisitor::transformLoop(const FoundLoop &found) {
       Lexer::getSourceText(loopRange, sm, theRewriter.getLangOpts()).str() +
       "\n";
 
-  if (loopPragmas[0].technique != "lbpp") {
+  if (loopPragmas[0].technique != "lbpp" &&
+      loopPragmas[0].technique != "static") {
     llvm::errs() << where << ": warning: technique '"
                  << loopPragmas[0].technique
                  << "' is not supported, loop left unchanged\n";
@@ -147,11 +150,21 @@ void ProteasASTVisitor::transformLoop(const FoundLoop &found) {
     return;
 
   ASTContext &context = function->getASTContext();
-  codeBefore[function] += generateDataStructs(info, loopId, context) +
-                          generateFunc(info, loopId, context) +
-                          generateChunkedFunc(info, loopId, context);
-  setupDecls[function] += generateSetupDecls(info, loopId);
-  loopCode[loop] = generateSetupCode(info, loopId);
+  codeBefore[function] += generateDataStructs(info, loopId, context);
+  if (loopPragmas[0].technique == "static") {
+    codeBefore[function] += generateStaticFunc(info, loopId, context);
+    codeBefore[function] += generateStaticChunkedFunc(info, loopId, context);
+    setupDecls[function] += generateStaticSetupDecls(info, loopId);
+    loopCode[loop] = generateStaticSetupCode(info, loopId);
+    headers.insert("#include <static.h>");
+    return;
+  }
+
+  codeBefore[function] += generateLBPPFunc(info, loopId, context);
+  codeBefore[function] += generateLBPPChunkedFunc(info, loopId, context);
+  setupDecls[function] += generateLBPPSetupDecls(info, loopId);
+  loopCode[loop] = generateLBPPSetupCode(info, loopId);
+  headers.insert("#include <lbpp.h>");
 }
 
 std::string ProteasASTVisitor::printFunction(FunctionDecl *func,
@@ -211,10 +224,12 @@ std::string ProteasASTVisitor::printFile(ASTContext &context) {
             "#include <stdio.h>\n"
             "#include <stdlib.h>\n"
             "#include <unistd.h>\n";
-    for (const std::string &header :
-         {"#include <proteas_rts.h>", "#include <lbpp.h>"}) {
+    if (std::find(includes.begin(), includes.end(),
+                  "#include <proteas_rts.h>") == includes.end())
+      code += "#include <proteas_rts.h>\n";
+    for (const std::string &header : headers) {
       if (std::find(includes.begin(), includes.end(), header) == includes.end())
-        code += header + std::string("\n");
+        code += header + "\n";
     }
   }
   for (const std::string &include : includes)

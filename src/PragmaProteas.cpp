@@ -9,10 +9,10 @@
 using namespace clang;
 
 static bool knownClause(const std::string &technique, const std::string &name) {
-  if (technique != "lbpp")
+  if (technique != "lbpp" && technique != "static")
     return true;
   return name == "num_threads" || name == "chunk_size" || name == "shared" ||
-         name == "private" || name == "sequential" || name == "parallel";
+         name == "private" || isStageClause(technique, name);
 }
 
 void ProteasPragmaHandler::HandlePragma(Preprocessor &pp,
@@ -71,4 +71,10 @@ void ProteasPragmaHandler::HandlePragma(Preprocessor &pp,
     pragma.clauses.push_back(clause);
   }
   pragmas.push_back(pragma);
+}
+
+bool isStageClause(const std::string &technique, const std::string &name) {
+  if (technique == "static" || technique == "pipelite")
+    return name == "dependent" || name == "independent";
+  return name == "sequential" || name == "parallel";
 }

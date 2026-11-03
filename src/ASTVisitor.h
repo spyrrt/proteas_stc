@@ -57,6 +57,7 @@ private:
   std::map<clang::FunctionDecl *, std::string> codeBefore;
   std::map<clang::FunctionDecl *, std::string> setupDecls;
   std::map<clang::WhileStmt *, std::string> loopCode;
+  std::set<std::string> headers;
 };
 
 #endif

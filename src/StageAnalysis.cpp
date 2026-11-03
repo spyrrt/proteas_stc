@@ -1,4 +1,5 @@
 #include "StageAnalysis.h"
+#include "PragmaProteas.h"
 
 #include "clang/AST/Expr.h"
 #include "clang/AST/RecursiveASTVisitor.h"
@@ -46,7 +47,7 @@ static std::string stageBefore(SourceLocation from, SourceLocation to,
       continue;
 
     for (const ProteasClause &clause : pragma.clauses) {
-      if (clause.name == "sequential" || clause.name == "parallel")
+      if (isStageClause(pragma.technique, clause.name))
         stage = clause.name;
     }
   }
@@ -98,8 +99,9 @@ ProteasLoop analyzeLoop(WhileStmt *loop,
 
     if (!type.empty()) {
       Stage stage;
-      stage.type =
-          type == "parallel" ? StageType::Parallel : StageType::Sequential;
+      stage.type = (type == "parallel" || type == "independent")
+                       ? StageType::Parallel
+                       : StageType::Sequential;
       result.stages.push_back(stage);
     }
     result.stages.back().stmts.push_back(stmt);
