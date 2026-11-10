@@ -1,8 +1,14 @@
 #include "StageAnalysis.h"
 #include "PragmaProteas.h"
 
+#include "clang/AST/Decl.h"
 #include "clang/AST/Expr.h"
 #include "clang/AST/RecursiveASTVisitor.h"
+
+#include "clang/AST/Stmt.h"
+#include "llvm/Support/SaveAndRestore.h"
+
+#include <algorithm>
 
 using namespace clang;
 
@@ -25,6 +31,63 @@ public:
     return true;
   }
 };
+
+class VarDeclCollector : public RecursiveASTVisitor<VarDeclCollector> {
+public:
+  std::vector<VarDecl *> vars;
+
+  bool VisitVarDecl(VarDecl *var) {
+    vars.push_back(var);
+    return true;
+  }
+};
+
+class JumpCollector : public RecursiveASTVisitor<JumpCollector> {
+  using BaseType = RecursiveASTVisitor<JumpCollector>;
+  int loops = 0;
+  int switches = 0;
+
+public:
+  std::vector<Stmt *> jumps;
+
+  bool TraverseStmt(Stmt *stmt) { return BaseType::TraverseStmt(stmt); }
+
+  bool TraverseWhileStmt(WhileStmt *stmt) {
+    llvm::SaveAndRestore<int> inLoop(loops, loops + 1);
+    return BaseType::TraverseWhileStmt(stmt);
+  }
+  bool TraverseForStmt(ForStmt *stmt) {
+    llvm::SaveAndRestore<int> inLoop(loops, loops + 1);
+    return BaseType::TraverseForStmt(stmt);
+  }
+  bool TraverseDoStmt(DoStmt *stmt) {
+    llvm::SaveAndRestore<int> inLoop(loops, loops + 1);
+    return BaseType::TraverseDoStmt(stmt);
+  }
+  bool TraverseSwitchStmt(SwitchStmt *stmt) {
+    llvm::SaveAndRestore<int> inSwitch(switches, switches + 1);
+    return BaseType::TraverseSwitchStmt(stmt);
+  }
+
+  bool VisitBreakStmt(BreakStmt *stmt) {
+    if (loops == 0 && switches == 0)
+      jumps.push_back(stmt);
+    return true;
+  }
+  bool VisitContinueStmt(ContinueStmt *stmt) {
+    if (loops == 0)
+      jumps.push_back(stmt);
+    return true;
+  }
+  bool VisitReturnStmt(ReturnStmt *stmt) {
+    jumps.push_back(stmt);
+    return true;
+  }
+  bool VisitGotoStmt(GotoStmt *stmt) {
+    jumps.push_back(stmt);
+    return true;
+  }
+};
 } // namespace
 
 static VarDecl *findVar(const std::vector<VarDecl *> &vars,
@@ -34,6 +97,10 @@ static VarDecl *findVar(const std::vector<VarDecl *> &vars,
       return var;
   }
   return nullptr;
+}
+
+static bool contains(const std::vector<VarDecl *> &vars, VarDecl *var) {
+  return std::find(vars.begin(), vars.end(), var) != vars.end();
 }
 
 static std::string stageBefore(SourceLocation from, SourceLocation to,
@@ -66,6 +133,8 @@ ProteasLoop analyzeLoop(WhileStmt *loop,
         result.numThreads = clause.args[0];
       } else if (clause.name == "chunk_size" && !clause.args.empty()) {
         result.chunkSize = clause.args[0];
+      } else if (clause.name == "queue_size" && !clause.args.empty()) {
+        result.queueSize = clause.args[0];
       } else if (clause.name == "shared") {
         for (const std::string &name : clause.args)
           result.sharedNames.push_back(name);
@@ -107,5 +176,43 @@ ProteasLoop analyzeLoop(WhileStmt *loop,
     result.stages.back().stmts.push_back(stmt);
     prev = loc;
   }
+
+  for (const ProteasPragma &pragma : pragmas) {
+    bool stagePragma = false;
+    for (const ProteasClause &clause : pragma.clauses)
+      stagePragma = stagePragma || isStageClause(pragma.technique, clause.name);
+    if (!stagePragma)
+      continue;
+    for (Stmt *stmt : compound->body()) {
+      SourceLocation begin = fileLoc(stmt, sm);
+      SourceLocation end = sm.getExpansionLoc(stmt->getEndLoc());
+      if (sm.isBeforeInTranslationUnit(begin, pragma.loc) &&
+          sm.isBeforeInTranslationUnit(pragma.loc, end))
+        result.nestedStagePragmas.push_back(pragma.loc);
+    }
+  }
+
+  JumpCollector jumps;
+  jumps.TraverseStmt(compound);
+  result.jumps = jumps.jumps;
+
+  for (size_t i = 0; i < result.stages.size(); i++) {
+    VarDeclCollector declared;
+    for (Stmt *stmt : result.stages[i].stmts)
+      declared.TraverseStmt(stmt);
+    for (size_t j = 0; j < result.stages.size(); j++) {
+      if (j == i)
+        continue;
+      VarUseCollector used;
+      for (Stmt *stmt : result.stages[j].stmts)
+        used.TraverseStmt(stmt);
+      for (VarDecl *var : used.vars) {
+        if (contains(declared.vars, var) &&
+            !contains(result.crossStageVars, var))
+          result.crossStageVars.push_back(var);
+      }
+    }
+  }
+
   return result;
 }

@@ -5,6 +5,7 @@
 
 #include "clang/AST/Decl.h"
 #include "clang/AST/Stmt.h"
+#include "clang/Basic/SourceLocation.h"
 #include "clang/Basic/SourceManager.h"
 
 #include <string>
@@ -21,12 +22,17 @@ struct ProteasLoop {
   std::vector<Stage> stages;
   std::string numThreads;
   std::string chunkSize;
+  std::string queueSize;
   std::vector<std::string> sharedNames;
   std::vector<std::string> privateNames;
 
   // nullptr if var is not found
   std::vector<clang::VarDecl *> sharedVars;
   std::vector<clang::VarDecl *> privateVars;
+
+  std::vector<clang::SourceLocation> nestedStagePragmas;
+  std::vector<clang::Stmt *> jumps;
+  std::vector<clang::VarDecl *> crossStageVars;
 };
 
 ProteasLoop analyzeLoop(clang::WhileStmt *loop,

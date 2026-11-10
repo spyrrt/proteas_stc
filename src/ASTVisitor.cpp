@@ -1,6 +1,7 @@
 #include "ASTVisitor.h"
 #include "CodeGen.h"
 #include "LBPPCodeGen.h"
+#include "PSDSWPCodeGen.h"
 #include "StageAnalysis.h"
 #include "StaticCodeGen.h"
 
@@ -23,6 +24,45 @@ static bool clauseGiven(const std::string &value, const std::string &name,
     return true;
   llvm::errs() << where << ": error: missing " << name << "(...) clause\n";
   return false;
+}
+
+static bool bodyChecked(const ProteasLoop &info, SourceManager &sm) {
+  for (SourceLocation loc : info.nestedStagePragmas)
+    llvm::errs() << sm.getFilename(loc) << ":" << sm.getSpellingLineNumber(loc)
+                 << ": error: stage pragmas inside an if or a loop are not "
+                    "supported\n";
+  for (Stmt *stmt : info.jumps) {
+    SourceLocation loc = sm.getExpansionLoc(stmt->getBeginLoc());
+    std::string kind = isa<BreakStmt>(stmt)      ? "break"
+                       : isa<ContinueStmt>(stmt) ? "continue"
+                       : isa<ReturnStmt>(stmt)   ? "return"
+                                                 : "goto";
+    llvm::errs() << sm.getFilename(loc) << ":" << sm.getSpellingLineNumber(loc)
+                 << ": error: '" << kind
+                 << "' is not allowed in a proteas loop\n";
+  }
+  for (VarDecl *var : info.crossStageVars) {
+    SourceLocation loc = sm.getExpansionLoc(var->getLocation());
+    llvm::errs() << sm.getFilename(loc) << ":" << sm.getSpellingLineNumber(loc)
+                 << ": error: '" << var->getName()
+                 << "' is declared in one stage and used in another, declare "
+                    "it before the loop and add it to private(...)\n";
+  }
+  return info.nestedStagePragmas.empty() && info.jumps.empty() &&
+         info.crossStageVars.empty();
+}
+
+static bool noParallelInARow(const ProteasLoop &info,
+                             const std::string &where) {
+  for (size_t i = 1; i < info.stages.size(); i++)
+    if (info.stages[i].type == StageType::Parallel &&
+        info.stages[i - 1].type == StageType::Parallel) {
+      llvm::errs() << where
+                   << ": error: two parallel stages in a row are not "
+                      "supported by psdswp\n";
+      return false;
+    }
+  return true;
 }
 
 static bool allVarsFound(const std::vector<std::string> &names,
@@ -129,7 +169,8 @@ void ProteasASTVisitor::transformLoop(const FoundLoop &found) {
       "\n";
 
   if (loopPragmas[0].technique != "lbpp" &&
-      loopPragmas[0].technique != "static") {
+      loopPragmas[0].technique != "static" &&
+      loopPragmas[0].technique != "psdswp") {
     llvm::errs() << where << ": warning: technique '"
                  << loopPragmas[0].technique
                  << "' is not supported, loop left unchanged\n";
@@ -138,19 +179,42 @@ void ProteasASTVisitor::transformLoop(const FoundLoop &found) {
 
   ProteasLoop info = analyzeLoop(loop, loopPragmas, pragmas, sm);
 
+  bool loopBodyOK = bodyChecked(info, sm);
   bool sharedOK = allVarsFound(info.sharedNames, info.sharedVars, where);
   bool privateOK = allVarsFound(info.privateNames, info.privateVars, where);
   bool bothOK = notBoth(info.sharedNames, info.privateNames, where);
   bool threadsOK = clauseGiven(info.numThreads, "num_threads", where);
   bool chunkOK = clauseGiven(info.chunkSize, "chunk_size", where);
   bool bodyOK = isa<CompoundStmt>(loop->getBody());
+  bool psdswpOK = true;
+
+  if (loopPragmas[0].technique == "psdswp") {
+    bool queueOK = clauseGiven(info.queueSize, "queue_size", where);
+    bool stagesOK = noParallelInARow(info, where);
+    bool stageCountOK = info.stages.size() > 1;
+    psdswpOK = queueOK && stagesOK && stageCountOK;
+    if (!stageCountOK)
+      llvm::errs() << where
+                   << ": error: psdswp needs at least one stage pragma\n";
+  }
+
   if (!bodyOK)
     llvm::errs() << where << ": error: the loop body must be a { } block\n";
-  if (!sharedOK || !privateOK || !bothOK || !threadsOK || !chunkOK || !bodyOK)
+
+  if (!loopBodyOK || !sharedOK || !privateOK || !bothOK || !threadsOK ||
+      !chunkOK || !psdswpOK || !bodyOK)
     return;
 
   ASTContext &context = function->getASTContext();
   codeBefore[function] += generateDataStructs(info, loopId, context);
+  if (loopPragmas[0].technique == "psdswp") {
+    codeBefore[function] += generatePSDSWPFuncs(info, loopId, context);
+    codeBefore[function] += generatePSDSWPChunkedFuncs(info, loopId, context);
+    setupDecls[function] += generatePSDSWPSetupDecls(info, loopId);
+    loopCode[loop] = generatePSDSWPSetupCode(info, loopId);
+    headers.insert("#include <psdswp.h>");
+    return;
+  }
   if (loopPragmas[0].technique == "static") {
     codeBefore[function] += generateStaticFunc(info, loopId, context);
     codeBefore[function] += generateStaticChunkedFunc(info, loopId, context);
