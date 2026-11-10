@@ -4,6 +4,7 @@
 #include "PSDSWPCodeGen.h"
 #include "StageAnalysis.h"
 #include "StaticCodeGen.h"
+#include "URTSCodeGen.h"
 
 #include "clang/AST/ASTContext.h"
 #include "clang/AST/Decl.h"
@@ -63,6 +64,16 @@ static bool noParallelInARow(const ProteasLoop &info,
       return false;
     }
   return true;
+}
+
+static bool noLocalThreads(const std::string &numThreads,
+                           FunctionDecl *function, const std::string &technique,
+                           const std::string &where) {
+  std::vector<std::string> names = localVarsIn(numThreads, function->getBody());
+  for (const std::string &name : names)
+    llvm::errs() << where << ": error: '" << name << "' is a local variable, "
+                 << technique << " can't use it in num_threads(...)\n";
+  return names.empty();
 }
 
 static bool allVarsFound(const std::vector<std::string> &names,
@@ -170,7 +181,8 @@ void ProteasASTVisitor::transformLoop(const FoundLoop &found) {
 
   if (loopPragmas[0].technique != "lbpp" &&
       loopPragmas[0].technique != "static" &&
-      loopPragmas[0].technique != "psdswp") {
+      loopPragmas[0].technique != "psdswp" &&
+      loopPragmas[0].technique != "urts") {
     llvm::errs() << where << ": warning: technique '"
                  << loopPragmas[0].technique
                  << "' is not supported, loop left unchanged\n";
@@ -187,6 +199,13 @@ void ProteasASTVisitor::transformLoop(const FoundLoop &found) {
   bool chunkOK = clauseGiven(info.chunkSize, "chunk_size", where);
   bool bodyOK = isa<CompoundStmt>(loop->getBody());
   bool psdswpOK = true;
+  bool urtsOK = true;
+  bool localThreadsOK = true;
+
+  if (loopPragmas[0].technique == "psdswp" ||
+      loopPragmas[0].technique == "urts")
+    localThreadsOK = noLocalThreads(info.numThreads, function,
+                                    loopPragmas[0].technique, where);
 
   if (loopPragmas[0].technique == "psdswp") {
     bool queueOK = clauseGiven(info.queueSize, "queue_size", where);
@@ -198,15 +217,28 @@ void ProteasASTVisitor::transformLoop(const FoundLoop &found) {
                    << ": error: psdswp needs at least one stage pragma\n";
   }
 
+  if (loopPragmas[0].technique == "urts") {
+    bool bufferOK = clauseGiven(info.bufferSize, "buffer_size", where);
+    urtsOK = bufferOK;
+  }
+
   if (!bodyOK)
     llvm::errs() << where << ": error: the loop body must be a { } block\n";
 
   if (!loopBodyOK || !sharedOK || !privateOK || !bothOK || !threadsOK ||
-      !chunkOK || !psdswpOK || !bodyOK)
+      !chunkOK || !psdswpOK || !urtsOK || !bodyOK || !localThreadsOK)
     return;
 
   ASTContext &context = function->getASTContext();
   codeBefore[function] += generateDataStructs(info, loopId, context);
+  if (loopPragmas[0].technique == "urts") {
+    codeBefore[function] += generateURTSFuncs(info, loopId, context);
+    codeBefore[function] += generateURTSChunkedFuncs(info, loopId, context);
+    setupDecls[function] += generateURTSSetupDecls(info, loopId);
+    loopCode[loop] = generateURTSSetupCode(info, loopId);
+    headers.insert("#include <urts.h>");
+    return;
+  }
   if (loopPragmas[0].technique == "psdswp") {
     codeBefore[function] += generatePSDSWPFuncs(info, loopId, context);
     codeBefore[function] += generatePSDSWPChunkedFuncs(info, loopId, context);

@@ -9,6 +9,7 @@
 #include "llvm/Support/SaveAndRestore.h"
 
 #include <algorithm>
+#include <cctype>
 
 using namespace clang;
 
@@ -121,6 +122,25 @@ static std::string stageBefore(SourceLocation from, SourceLocation to,
   return stage;
 }
 
+std::vector<std::string> localVarsIn(const std::string &text, Stmt *body) {
+  VarDeclCollector declared;
+  declared.TraverseStmt(body);
+
+  std::vector<std::string> result;
+  std::string name;
+  for (size_t i = 0; i <= text.size(); i++) {
+    if (i < text.size() && (isalnum(text[i]) || text[i] == '_')) {
+      name += text[i];
+      continue;
+    }
+    if (!name.empty() && !isdigit(name[0]) && findVar(declared.vars, name) &&
+        std::find(result.begin(), result.end(), name) == result.end())
+      result.push_back(name);
+    name.clear();
+  }
+  return result;
+}
+
 ProteasLoop analyzeLoop(WhileStmt *loop,
                         const std::vector<ProteasPragma> &loopPragmas,
                         const std::vector<ProteasPragma> &pragmas,
@@ -135,6 +155,8 @@ ProteasLoop analyzeLoop(WhileStmt *loop,
         result.chunkSize = clause.args[0];
       } else if (clause.name == "queue_size" && !clause.args.empty()) {
         result.queueSize = clause.args[0];
+      } else if (clause.name == "buffer_size" && !clause.args.empty()) {
+        result.bufferSize = clause.args[0];
       } else if (clause.name == "shared") {
         for (const std::string &name : clause.args)
           result.sharedNames.push_back(name);

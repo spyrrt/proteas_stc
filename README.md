@@ -8,7 +8,7 @@
 ## Assumptions about the pragmas
 
 - Every pragma has the form `#pragma proteas <technique> <clause> <clause> ...`.
-- Only the `lbpp`, `static` and `psdswp` techniques are transformed.
+- Only the `lbpp`, `static`, `psdswp` and `urts` techniques are transformed.
 - The loop is a `while` loop. For any other loop with proteas pragmas it prints
   a warning that no while loop was found, and the loop is left unchanged.
 - The loop pragmas (`num_threads`, `chunk_size`, `shared`, `private`) are on the
@@ -23,9 +23,12 @@
 - `num_threads(...)` and `chunk_size(...)` are copied into the generated code as
   they are written, so they can be numbers, variables, macros or expressions,
   also with parentheses and commas like `MIN(a, b)`.
-- - they are copied only into the `..._initialize` call of the technique, which
+- - they are copied into the `..._initialize` call of the technique, which
     goes where the loop was, so every variable that can be used at the loop can
     be used in them
+- - except for `psdswp` and `urts`: there `num_threads(...)` is also copied
+    into `local_threads`, so it can't use a local variable of the function.
+    Otherwise it prints an error.
 - - they are evaluated once, before the loop starts
 - `shared(...)` and `private(...)` contain only variable names. A variable can't
   be in both.
@@ -64,8 +67,8 @@ For every `while` loop with proteas pragmas directly above it, the tool checks:
 1. The technique is one of the six Proteas techniques. Otherwise it prints a
   warning that the technique is unknown and leaves the loop unchanged.
 2. The loop is directly in the function body. Otherwise it prints an error.
-3. The technique is `lbpp`, `static` or `psdswp`. Otherwise it prints a warning
-  that it is not supported and leaves the loop unchanged.
+3. The technique is `lbpp`, `static`, `psdswp` or `urts`. Otherwise it prints a
+  warning that it is not supported and leaves the loop unchanged.
 4. Every name in `shared(...)` and `private(...)` is a variable that the loop
   uses. Otherwise it prints an error.
 5. No variable is in both `shared(...)` and `private(...)`. Otherwise it prints
@@ -80,12 +83,15 @@ For every `while` loop with proteas pragmas directly above it, the tool checks:
 11. No variable declared in one stage is used in another stage. Otherwise it
   prints an error.
 12. `queue_size(...)` is given (only `psdswp`). Otherwise it prints an error.
-13. The loop has at least one stage pragma (only `psdswp`). Otherwise it prints
+13. `buffer_size(...)` is given (only `urts`). Otherwise it prints an error.
+14. The loop has at least one stage pragma (only `psdswp`). Otherwise it prints
   an error.
-14. There are no two parallel stages in a row (only `psdswp`). Otherwise it
+15. There are no two parallel stages in a row (only `psdswp`). Otherwise it
   prints an error.
+16. `num_threads(...)` doesn't use a local variable of the function (only
+  `psdswp` and `urts`). Otherwise it prints an error.
 
-If 2 or any of 4-14 fails, no code is generated for that loop and it is left
+If 2 or any of 4-16 fails, no code is generated for that loop and it is left
 unchanged. The other loops of the file are still transformed. The messages look
 like `input.c:11: error: ...` and `input.c:24: warning: ...`.
 
@@ -133,6 +139,12 @@ The example files don't have these, so they are guesses for now:
 - types in the generated structs are written the way Clang writes them
   (`unsigned long`).
 
+Known difference from the expected output:
+
+- in the URTS function of the example, the line between the declarations of
+  the function and the setup code has one tab in the expected output. The tool
+  prints an empty line there.
+
 ## Techniques
 
 | Technique | Status | Details |
@@ -140,7 +152,8 @@ The example files don't have these, so they are guesses for now:
 | LBPP | done | [docs/lbpp.md](docs/lbpp.md) |
 | Static | in progress | [docs/static.md](docs/static.md) |
 | PSDSWP | done | [docs/psdswp.md](docs/psdswp.md) |
-| URTS, Pipelight, Pipelite | not yet | |
+| URTS | done | [docs/urts.md](docs/urts.md) |
+| Pipelight, Pipelite | not yet | |
 
 ## Source files
 

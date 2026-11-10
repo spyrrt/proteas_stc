@@ -23,6 +23,7 @@ struct ProteasLoop {
   std::string numThreads;
   std::string chunkSize;
   std::string queueSize;
+  std::string bufferSize;
   std::vector<std::string> sharedNames;
   std::vector<std::string> privateNames;
 
@@ -39,5 +40,8 @@ ProteasLoop analyzeLoop(clang::WhileStmt *loop,
                         const std::vector<ProteasPragma> &loopPragmas,
                         const std::vector<ProteasPragma> &pragmas,
                         clang::SourceManager &sm);
+
+std::vector<std::string> localVarsIn(const std::string &text,
+                                     clang::Stmt *body);
 
 #endif

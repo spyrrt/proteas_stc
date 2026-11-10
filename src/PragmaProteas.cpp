@@ -9,9 +9,12 @@
 using namespace clang;
 
 static bool knownClause(const std::string &technique, const std::string &name) {
-  if (technique != "lbpp" && technique != "static" && technique != "psdswp")
+  if (technique != "lbpp" && technique != "static" && technique != "psdswp" &&
+      technique != "urts")
     return true;
   if (technique == "psdswp" && name == "queue_size")
+    return true;
+  if (technique == "urts" && name == "buffer_size")
     return true;
   return name == "num_threads" || name == "chunk_size" || name == "shared" ||
          name == "private" || isStageClause(technique, name);

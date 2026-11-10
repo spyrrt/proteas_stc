@@ -103,8 +103,10 @@ It can't handle:
 
 ### PragmaProteas helpers
 
-- `knownClause`: Checks if a clause name is one of the `lbpp` and `static`
-  clauses. For unsupported techniques it always says yes.
+- `knownClause`: Checks if a clause name is one of the clauses of the
+  technique (`lbpp`, `static`, `psdswp`, `urts`). `queue_size` is only known
+  for `psdswp` and `buffer_size` only for `urts`. For unsupported techniques it
+  always says yes.
 - `isStageClause`: Check is a stage name is valid for the technique.
 
 ## src/ASTVisitor.h
@@ -191,8 +193,9 @@ Transforms one loop, with the number in `loopId`. Step by step:
 2. Saves the loop as it is written, with its pragmas, in `loopCode`. This
   happens before the other checks, so a loop that is not transformed (other
   technique, or an error) is printed as it was.
-3. Checks the technique. Only `lbpp` and `static` are supported: for any other
-  technique it prints a warning and leaves the loop unchanged.
+3. Checks the technique. Only `lbpp`, `static`, `psdswp` and `urts` are
+  supported: for any other technique it prints a warning and leaves the loop
+  unchanged.
 4. Analyzes the loop, which gives back a `ProteasLoop` with the stages, clauses
   and variables.
 5. Checks for errors. Every name in shared/private must match a variable that the
@@ -200,15 +203,21 @@ Transforms one loop, with the number in `loopId`. Step by step:
   if the loop doesn't use it). A name that wasn't found is stored as nullptr.
   No name can be in both shared and private.
   `num_threads` and `chunk_size` must be given, and the loop body must be a
-  `{ }` block. If anything is wrong, the errors are printed and no code is
+  `{ }` block. The body must have no stage pragma inside an `if` or a loop, no
+  jump out of the loop, and no variable declared in one stage and used in
+  another. Then come the checks of the technique: `queue_size`, at least one
+  stage pragma and no two parallel stages in a row for `psdswp`, `buffer_size`
+  for `urts`, and no local variable in `num_threads` for both. If anything is
+  wrong, the errors are printed and no code is
   generated for this loop, because generating code with a nullptr, a missing
   clause or a body without braces would crash proteas_stc, produce invalid C or
   lose the body. The messages start with the file name and line, like
   `input.c:11: error: ...`.
 6. Generates code and saves it:
 
-- - the two structs, `loop_N_func` and `loop_N_chunked_func` in `codeBefore` of
-    the function that contains the loop
+- - the two structs and the functions of the technique in `codeBefore` of the
+    function that contains the loop (`loop_N_func` and `loop_N_chunked_func`,
+    or for `psdswp` and `urts` a plain and a chunked function for every stage)
 - - the setup declarations in `setupDecls` of that function
 - - the setup code in `loopCode` of the loop, in place of the original text
 
@@ -268,12 +277,21 @@ The pragmas must be directly above the loop, with no blank lines in between.
 
 ### Helpers (ASTVisitor)
 
-1. `clauseGiven`: Checks that a clause (`num_threads` or `chunk_size`) was
-  given. If its value is empty, it prints an error.
+1. `clauseGiven`: Checks that a clause (`num_threads`, `chunk_size`,
+  `queue_size` or `buffer_size`) was given. If its value is empty, it prints an
+  error.
 2. `allVarsFound`: Checks that every name in shared/private was matched to a
   real variable. For any name whose variable is `nullptr`, it prints an error.
 3. `notBoth`: Checks that no name is in both shared and private. For every name
   that is, it prints an error.
+4. `bodyChecked`: Prints an error for every stage pragma inside an `if` or a
+  loop, every jump out of the loop and every variable used across stages that
+  `analyzeLoop` found.
+5. `noParallelInARow`: Checks that there are no two parallel stages in a row
+  (only for `psdswp`).
+6. `noLocalThreads`: Checks that `num_threads` doesn't use a local variable of
+  the function (only for `psdswp` and `urts`). For every local variable that
+  `localVarsIn` finds, it prints an error.
 
 ## src/StageAnalysis.h
 
@@ -285,11 +303,13 @@ It describes everything the tool knows about one proteas loop after analyzing it
   as pointers to the AST nodes.
 - `ProteasLoop`: everything the tool knows about one proteas loop.
 - - `stages`: all the stages in order (stages\[0\] is always the loop condition)
-- - `numThreads`, `chunkSize`: they're strings because the value can be a
-    variable name
+- - `numThreads`, `chunkSize`, `queueSize`, `bufferSize`: they're strings
+    because the value can be a variable name
 - - `sharedNames`, `privateNames`: they're needed for error messages
 - - `sharedVars`, `privateVars`: the real variables (VarDecl *). They're in the
     same order as the names. If a name wasn't found, its entry is `nullptr`.
+- - `nestedStagePragmas`, `jumps`, `crossStageVars`: what the body checks
+    found. They're printed as errors in `ASTVisitor.cpp`.
 
 ## src/StageAnalysis.cpp
 
@@ -310,6 +330,22 @@ ProteasLoop "result sheet", plus the small helpers it uses.
   current one. If there is one then the statement starts a new stage of that type.
   If not then it belongs to the current stage. The statements before the first
   stage pragma belong to stage 0, together with the loop condition.
+5. Finds the stage pragmas that are inside a statement of the body (an `if` or
+  a loop). They are between the start and the end of that statement, so step 4
+  didn't see them.
+6. Finds the jumps that leave the loop.
+7. Finds the variables that are declared in one stage and used in another.
+
+### localVarsIn
+
+Returns the names in a piece of text (the `num_threads` clause) that are
+variables declared in the function body.
+
+1. Collects every variable declared in the body.
+2. Reads the text one character at a time and builds a name from letters,
+  digits and `_`. Any other character ends the name.
+3. Keeps the name if it doesn't start with a digit (a number), is one of the
+  collected variables, and is not in the result already.
 
 ### Helpers (StageAnalysis)
 
@@ -323,6 +359,13 @@ ProteasLoop "result sheet", plus the small helpers it uses.
 4. `stageBefore`: Searches for a stage pragma between two positions. It
   returns stage word of the technique, or "" (none). If there are several,
   it returns the last one.
+5. `VarDeclCollector`: like `VarUseCollector`, but it collects the variables
+  that a piece of code declares.
+6. `JumpCollector`: collects every `break`, `continue`, `return` and `goto`
+  that leaves the loop. It counts how deep it is inside loops and `switch`
+  statements of the body: a `break` there leaves only that loop or `switch`,
+  and a `continue` inside a loop of the body is fine too.
+7. `contains`: Checks if a variable is in a list.
 
 ## src/CodeGen.cpp
 
@@ -411,3 +454,50 @@ works is in [static.md](static.md).
   `staticsched_initialize` and `staticsched_release_memory`. There are no
   tokens, so instead of their number it passes the size of the private struct,
   because the runtime allocates the private data.
+
+## src/PSDSWPCodeGen.cpp
+
+It contains the `psdswp` code generation part of the tool. How the technique
+works is in [psdswp.md](psdswp.md).
+
+- `generatePSDSWPFuncs`: writes `loop_N_func0`, `loop_N_func1`, ..., one for
+  every stage.
+- `generatePSDSWPChunkedFuncs`: writes `loop_N_chunked_func0`, ..., one for
+  every stage.
+- - both call `generatePSDSWPStageFunc` for every stage. It writes one stage
+    function, plain or chunked.
+- `generatePSDSWPSetupDecls`: the same declarations as LBPP's, with the PSDSWP
+  state (`loop_N_psdswp`), and the lists `pattern`, `local_threads` and
+  `executed_func` with one entry for every stage.
+- `generatePSDSWPSetupCode`: the same as LBPP's, but it calls
+  `psdswp_initialize` with the total number of threads, the queue size, the
+  number of stages and the lists, and `psdswp_release_memory`.
+
+Helpers:
+
+1. `isParallel`: Checks if a stage is parallel.
+2. `inputQueue`, `outputQueue`: the queue a stage reads from and writes to.
+  They depend on whether the stage and the stage before or after it are
+  parallel.
+3. `enqueueLines`: the lines that pass a task on to the next stage.
+4. `terminateOutput`: the lines that terminate the output queues at the end.
+
+## src/URTSCodeGen.cpp
+
+It contains the `urts` code generation part of the tool. How the technique
+works is in [urts.md](urts.md).
+
+- `generateURTSFuncs`, `generateURTSChunkedFuncs`: the same as PSDSWP's, with
+  `generateURTSStageFunc`.
+- `generateURTSSetupDecls`: the same as PSDSWP's, with the URTS state
+  (`loop_N_urts`) and without `pattern`.
+- `generateURTSSetupCode`: the same as PSDSWP's, but it calls
+  `urts_initialize` with the buffer size instead of the queue size, and the
+  size of the private struct, because the runtime allocates the private data.
+  At the end it calls `urts_release_memory`.
+
+Helpers:
+
+1. `isParallel`: Checks if a stage is parallel.
+2. `bufferAction`: the line that passes a task on: `urts_buffer_write` to the
+  next stage, or `urts_buffer_release` in the last stage.
