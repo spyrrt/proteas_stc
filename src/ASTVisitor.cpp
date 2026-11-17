@@ -53,19 +53,6 @@ static bool bodyChecked(const ProteasLoop &info, SourceManager &sm) {
          info.crossStageVars.empty();
 }
 
-static bool noParallelInARow(const ProteasLoop &info,
-                             const std::string &where) {
-  for (size_t i = 1; i < info.stages.size(); i++)
-    if (info.stages[i].type == StageType::Parallel &&
-        info.stages[i - 1].type == StageType::Parallel) {
-      llvm::errs() << where
-                   << ": error: two parallel stages in a row are not "
-                      "supported by psdswp\n";
-      return false;
-    }
-  return true;
-}
-
 static bool noLocalThreads(const std::string &numThreads,
                            FunctionDecl *function, const std::string &technique,
                            const std::string &where) {
@@ -209,9 +196,8 @@ void ProteasASTVisitor::transformLoop(const FoundLoop &found) {
 
   if (loopPragmas[0].technique == "psdswp") {
     bool queueOK = clauseGiven(info.queueSize, "queue_size", where);
-    bool stagesOK = noParallelInARow(info, where);
     bool stageCountOK = info.stages.size() > 1;
-    psdswpOK = queueOK && stagesOK && stageCountOK;
+    psdswpOK = queueOK && stageCountOK;
     if (!stageCountOK)
       llvm::errs() << where
                    << ": error: psdswp needs at least one stage pragma\n";

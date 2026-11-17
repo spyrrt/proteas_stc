@@ -31,40 +31,33 @@ std::string generateStaticFunc(const ProteasLoop &info, int loopId,
   std::string condition =
       rewriteStmt(info.stages[0].stmts[0], info, "pd->", context);
 
-  code += "\t\tstaticsched_proceed(staticsched, 1, thread.id);\n\n"
-          "\t\tif (staticsched->loop_condition)\n"
-          "\t\t{\n"
-          "\t\t\tif ((staticsched->loop_condition = (" +
-          condition +
-          ")))\n"
-          "\t\t\t{\n" +
-          stmtLines(info.stages[0].stmts, 1, "\t\t\t\t", info, "pd->", context);
-
-  bool lastIsBlock =
-      info.stages[0].stmts.size() > 1 && isBlock(info.stages[0].stmts.back());
-  for (size_t i = 1; i < info.stages.size(); i++) {
-    const Stage &stage = info.stages[i];
-    bool dependent = stage.type == StageType::Sequential;
-
-    if (lastIsBlock)
-      code += "\n";
-
-    code += "\t\t\t\ttasklet->next_stage_id[0]++;\n\n"
-            "\t\t\t\tstaticsched_update_stage_id(staticsched, "
+  ProteasLoop infoWithPragmas = info;
+  for (const StagePragma &pragma : info.stagePragmas) {
+    std::string next;
+    if (pragma.argument.empty())
+      next = "tasklet->next_stage_id[0]++;\n";
+    else
+      next = "tasklet->next_stage_id[0] = " +
+             renameNames(info, pragma.argument, "pd->") + ";\n";
+    next += "\n"
+            "staticsched_update_stage_id(staticsched, "
             "tasklet->next_stage_id[0] - 1, thread.id);\n";
-
-    if (dependent)
-      code += "\t\t\t\tstaticsched_proceed(staticsched, "
-              "tasklet->next_stage_id[0], thread.id);\n";
-
-    if (isBlock(stage.stmts.front()))
-      code += "\n";
-
-    code += stmtLines(stage.stmts, 0, "\t\t\t\t", info, "pd->", context);
-
-    lastIsBlock = isBlock(stage.stmts.back());
+    if (pragma.type == StageType::Sequential)
+      next += "staticsched_proceed(staticsched, tasklet->next_stage_id[0], "
+              "thread.id);\n";
+    infoWithPragmas.pragmaCode.push_back(next);
   }
-  code += "\n";
+
+  code +=
+      "\t\tstaticsched_proceed(staticsched, 1, thread.id);\n\n"
+      "\t\tif (staticsched->loop_condition)\n"
+      "\t\t{\n"
+      "\t\t\tif ((staticsched->loop_condition = (" +
+      condition +
+      ")))\n"
+      "\t\t\t{\n" +
+      blockLines(info.loopBody, "\t\t\t\t", infoWithPragmas, "pd->", context) +
+      "\n";
 
   code += "\t\t\t\tstaticsched_complete_tasklet(staticsched, thread.id);\n"
           "\t\t\t}\n"
@@ -119,8 +112,9 @@ std::string generateStaticChunkedFunc(const ProteasLoop &info, int loopId,
       "\t\tswitch (tasklet->stage_sign[tasklet->c])\n"
       "\t\t{\n";
 
-  for (size_t i = 0; i < info.stages.size(); i++) {
-    const Stage &stage = info.stages[i];
+  for (size_t i = 0; i <= info.stagePragmas.size(); i++) {
+    bool dependent =
+        i == 0 || info.stagePragmas[i - 1].type == StageType::Sequential;
     std::string s = std::to_string(i + 1);
     if (i > 0)
       code += "\n";
@@ -131,7 +125,7 @@ std::string generateStaticChunkedFunc(const ProteasLoop &info, int loopId,
             "tasklet->min_stage_id)\n"
             "\t\t\t\t{\n";
 
-    if (stage.type == StageType::Sequential) {
+    if (dependent) {
       code += "\t\t\t\t\tif (tasklet->c == 0)\n"
               "\t\t\t\t\t{\n"
               "\t\t\t\t\t\tgoto chunked_proceed_stage_" +
@@ -195,58 +189,59 @@ std::string generateStaticChunkedFunc(const ProteasLoop &info, int loopId,
           ")))\n"
           "\t\t\t{\n";
 
-  if (info.stages[0].stmts.size() > 1)
-    code +=
-        stmtLines(info.stages[0].stmts, 1, "\t\t\t\t", info, access, context) +
-        "\n";
+  ProteasLoop loopWithPragmas = info;
+  loopWithPragmas.startsWithBlock = true;
+  for (size_t i = 0; i < info.stagePragmas.size(); i++) {
+    const StagePragma &pragma = info.stagePragmas[i];
+    std::string s = std::to_string(i + 2);
+    std::string stage = "tasklet->next_stage_id[tasklet->c] + 1";
+    if (!pragma.argument.empty())
+      stage = renameNames(info, pragma.argument, access);
 
-  bool lastIsBlock =
-      info.stages[0].stmts.size() > 1 && isBlock(info.stages[0].stmts.back());
-  for (size_t i = 1; i < info.stages.size(); i++) {
-    const Stage &stage = info.stages[i];
-    bool dependent = stage.type == StageType::Sequential;
-    std::string s = std::to_string(i + 1);
-
-    if (i > 1)
-      code += "\n";
-
-    code +=
-        "\t\t\t\tif (tasklet->new_min > tasklet->next_stage_id[tasklet->c] + "
-        "1)\n"
-        "\t\t\t\t{\n"
-        "\t\t\t\t\ttasklet->new_min = tasklet->next_stage_id[tasklet->c] + 1;\n"
-        "\t\t\t\t}\n\n"
-        "\t\t\t\ttasklet->stage_sign[tasklet->c] = " +
-        s +
-        ";\n"
-        "\t\t\t\ttasklet->next_stage_id[tasklet->c]++;\n\n"
-        "\t\t\t\tif (++tasklet->c < tasklet->chunk_size)\n"
-        "\t\t\t\t{\n"
-        "\t\t\t\t\tgoto chunked_stage_handler_" +
-        id +
-        ";\n"
-        "\t\t\t\t}\n\n"
-        "\t\t\t\tgoto chunked_update_stage_id_handler_" +
-        id + ";\n\n";
-
-    if (dependent)
-      code += "\t\t\t\tchunked_proceed_stage_" + s + "_" + id +
+    std::string next = "if (tasklet->new_min > " + stage +
+                       ")\n"
+                       "{\n"
+                       "\ttasklet->new_min = " +
+                       stage +
+                       ";\n"
+                       "}\n\n"
+                       "tasklet->stage_sign[tasklet->c] = " +
+                       s + ";\n";
+    if (pragma.argument.empty())
+      next += "tasklet->next_stage_id[tasklet->c]++;\n";
+    else
+      next += "tasklet->next_stage_id[tasklet->c] = " + stage + ";\n";
+    next += "\n"
+            "if (++tasklet->c < tasklet->chunk_size)\n"
+            "{\n"
+            "\tgoto chunked_stage_handler_" +
+            id +
+            ";\n"
+            "}\n\n"
+            "goto chunked_update_stage_id_handler_" +
+            id + ";\n\n";
+    if (pragma.type == StageType::Sequential)
+      next += "chunked_proceed_stage_" + s + "_" + id +
               ":\n"
-              "\t\t\t\tstaticsched_proceed(staticsched, "
+              "staticsched_proceed(staticsched, "
               "tasklet->next_stage_id[tasklet->c], thread.id);\n\n";
-
-    code += "\t\t\t\tchunked_stage_" + s + "_" + id +
-            ":\n"
-            "\t\t\t\t;\n";
-
-    if (isBlock(stage.stmts.front()))
-      code += "\n";
-
-    code += stmtLines(stage.stmts, 0, "\t\t\t\t", info, access, context);
-
-    lastIsBlock = isBlock(stage.stmts.back());
+    next += "chunked_stage_" + s + "_" + id + ":\n;\n";
+    loopWithPragmas.pragmaCode.push_back(next);
   }
+  code +=
+      blockLines(info.loopBody, "\t\t\t\t", loopWithPragmas, access, context);
 
+  SourceManager &sm = context.getSourceManager();
+  bool lastIsBlock = false;
+  if (!info.loopBody->body_empty()) {
+    Stmt *last = info.loopBody->body_back();
+    lastIsBlock = isBlock(last);
+    for (const StagePragma &pragma : info.stagePragmas) {
+      if (sm.isBeforeInTranslationUnit(sm.getExpansionLoc(last->getEndLoc()),
+                                       pragma.loc))
+        lastIsBlock = false;
+    }
+  }
   if (lastIsBlock)
     code += "\n";
 

@@ -10,7 +10,13 @@ static bool isParallel(const ProteasLoop &info, size_t i) {
   return info.stages[i].type == StageType::Parallel;
 }
 
+static bool parallelAfterParallel(const ProteasLoop &info, size_t i) {
+  return i > 0 && isParallel(info, i) && isParallel(info, i - 1);
+}
+
 static std::string inputQueue(const ProteasLoop &info, size_t i) {
+  if (parallelAfterParallel(info, i))
+    return "psdswp->queue[" + std::to_string(i - 1) + "][thread.local_id][1]";
   if (isParallel(info, i))
     return "psdswp->queue[" + std::to_string(i) + "][thread.local_id][0]";
   if (isParallel(info, i - 1))
@@ -87,12 +93,13 @@ static std::string generatePSDSWPStageFunc(const ProteasLoop &info, int loopId,
     code += "\tunsigned int i;\n";
   if (chunked)
     code += "\tunsigned int c;\n";
-  code += "\n";
+  if (i > 0)
+    code += "\n";
   if (readsRoundRobin)
     code += "\tunsigned int next_deq_qid = 0;\n";
   if (writesRoundRobin)
     code += "\tunsigned int next_enq_qid = 0;\n";
-  if (readsRoundRobin || writesRoundRobin)
+  if (i == 0 || readsRoundRobin || writesRoundRobin)
     code += "\n";
 
   if (i == 0 && chunked) {
@@ -255,6 +262,12 @@ std::string generatePSDSWPSetupDecls(const ProteasLoop &info, int loopId) {
     }
   }
   code += patternCode + localThreadsCode + funcsCode;
+  for (size_t i = 0; i < count; i++) {
+    if (parallelAfterParallel(info, i)) {
+      code += "\tunsigned int " + prefix + "_j;\n";
+      break;
+    }
+  }
   return code;
 }
 
@@ -285,10 +298,37 @@ std::string generatePSDSWPSetupCode(const ProteasLoop &info, int loopId) {
           prefix + "_psdswp, " + localThreads + ", " + info.chunkSize + ", " +
           info.queueSize + ", " + std::to_string(info.stages.size()) + ", " +
           prefix + "_local_threads, " + prefix + "_pattern, " + prefix +
-          "_executed_func, sizeof(" + sharedType +
-          "));\n\n"
-          "\t" +
-          prefix + "_sd = (" + sharedType + " *) " + prefix + "_psdswp.sd;\n\n";
+          "_executed_func, sizeof(" + sharedType + "));\n\n";
+
+  std::string psdswp = prefix + "_psdswp";
+  std::string j = prefix + "_j";
+  for (size_t i = 0; i < info.stages.size(); i++) {
+    if (!parallelAfterParallel(info, i))
+      continue;
+    std::string queue = psdswp + ".queue[" + std::to_string(i) + "]";
+    std::string threads =
+        psdswp + ".current_local_threads[" + std::to_string(i) + "]";
+    code += "\t" + queue + " = (struct psdswp_queue_t **) malloc(" + threads +
+            " * sizeof(struct psdswp_queue_t *));\n\n"
+            "\tfor (" +
+            j + " = 0; " + j + " < " + threads + "; " + j +
+            "++)\n"
+            "\t{\n"
+            "\t\t" +
+            queue + "[" + j +
+            "] = (struct psdswp_queue_t *) malloc(2 * sizeof(struct "
+            "psdswp_queue_t));\n"
+            "\t\tpsdswp_queue_create(&" +
+            queue + "[" + j + "][0], " + info.queueSize +
+            ");\n"
+            "\t\tpsdswp_queue_create(&" +
+            queue + "[" + j + "][1], " + info.queueSize +
+            ");\n"
+            "\t}\n\n";
+  }
+
+  code += "\t" + prefix + "_sd = (" + sharedType + " *) " + prefix +
+          "_psdswp.sd;\n\n";
 
   for (const std::string &name : info.sharedNames)
     code += "\t" + prefix + "_sd->" + name + " = &" + name + ";\n";

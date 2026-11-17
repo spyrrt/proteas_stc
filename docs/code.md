@@ -205,14 +205,13 @@ Transforms one loop, with the number in `loopId`. Step by step:
   `num_threads` and `chunk_size` must be given, and the loop body must be a
   `{ }` block. The body must have no stage pragma inside an `if` or a loop, no
   jump out of the loop, and no variable declared in one stage and used in
-  another. Then come the checks of the technique: `queue_size`, at least one
-  stage pragma and no two parallel stages in a row for `psdswp`, `buffer_size`
-  for `urts`, and no local variable in `num_threads` for both. If anything is
-  wrong, the errors are printed and no code is
-  generated for this loop, because generating code with a nullptr, a missing
-  clause or a body without braces would crash proteas_stc, produce invalid C or
-  lose the body. The messages start with the file name and line, like
-  `input.c:11: error: ...`.
+  another. Then come the checks of the technique: `queue_size` and at least
+  one stage pragma for `psdswp`, `buffer_size` for `urts`, and no local
+  variable in `num_threads` for both. If anything is wrong, the errors are
+  printed and no code is generated for this loop, because generating code
+  with a nullptr, a missing clause or a body without braces would crash
+  proteas_stc, produce invalid C or lose the body. The messages start with the
+  file name and line, like `input.c:11: error: ...`.
 6. Generates code and saves it:
 
 - - the two structs and the functions of the technique in `codeBefore` of the
@@ -287,9 +286,7 @@ The pragmas must be directly above the loop, with no blank lines in between.
 4. `bodyChecked`: Prints an error for every stage pragma inside an `if` or a
   loop, every jump out of the loop and every variable used across stages that
   `analyzeLoop` found.
-5. `noParallelInARow`: Checks that there are no two parallel stages in a row
-  (only for `psdswp`).
-6. `noLocalThreads`: Checks that `num_threads` doesn't use a local variable of
+5. `noLocalThreads`: Checks that `num_threads` doesn't use a local variable of
   the function (only for `psdswp` and `urts`). For every local variable that
   `localVarsIn` finds, it prints an error.
 
@@ -301,6 +298,10 @@ It describes everything the tool knows about one proteas loop after analyzing it
   strings so that a typo is a compile error.
 - `Stage`: its type, and the statements that belong to it. The statements are stored
   as pointers to the AST nodes.
+- `StagePragma`: one stage pragma of the loop body: its type, where it is and
+  its argument (`dependent(stage)`, "" if there is none). Unlike a `Stage` it
+  has no statements, because a pragma inside an `if` or a loop doesn't split
+  the body into groups of statements.
 - `ProteasLoop`: everything the tool knows about one proteas loop.
 - - `stages`: all the stages in order (stages\[0\] is always the loop condition)
 - - `numThreads`, `chunkSize`, `queueSize`, `bufferSize`: they're strings
@@ -308,6 +309,13 @@ It describes everything the tool knows about one proteas loop after analyzing it
 - - `sharedNames`, `privateNames`: they're needed for error messages
 - - `sharedVars`, `privateVars`: the real variables (VarDecl *). They're in the
     same order as the names. If a name wasn't found, its entry is `nullptr`.
+- - `loopBody`: the `{ }` block of the loop
+- - `stagePragmas`: every stage pragma of the loop body, in file order, also
+    the ones inside an `if` or a loop
+- - `pragmaCode`, `startsWithBlock`: the code printed in place of every stage
+    pragma, and if that code starts with a block. They're empty in
+    `analyzeLoop`. A generator fills them in a copy of the `ProteasLoop`
+    (only Static).
 - - `nestedStagePragmas`, `jumps`, `crossStageVars`: what the body checks
     found. They're printed as errors in `ASTVisitor.cpp`.
 
@@ -330,11 +338,13 @@ ProteasLoop "result sheet", plus the small helpers it uses.
   current one. If there is one then the statement starts a new stage of that type.
   If not then it belongs to the current stage. The statements before the first
   stage pragma belong to stage 0, together with the loop condition.
-5. Finds the stage pragmas that are inside a statement of the body (an `if` or
+5. Saves the loop body and every stage pragma in it (`stagePragmas`).
+6. Finds the stage pragmas that are inside a statement of the body (an `if` or
   a loop). They are between the start and the end of that statement, so step 4
-  didn't see them.
-6. Finds the jumps that leave the loop.
-7. Finds the variables that are declared in one stage and used in another.
+  didn't see them. Not for `static`, which allows them.
+7. Finds the jumps that leave the loop. A `goto` to a label inside the loop
+  body doesn't leave it.
+8. Finds the variables that are declared in one stage and used in another.
 
 ### localVarsIn
 
@@ -364,7 +374,9 @@ variables declared in the function body.
 6. `JumpCollector`: collects every `break`, `continue`, `return` and `goto`
   that leaves the loop. It counts how deep it is inside loops and `switch`
   statements of the body: a `break` there leaves only that loop or `switch`,
-  and a `continue` inside a loop of the body is fine too.
+  and a `continue` inside a loop of the body is fine too. It also collects the
+  labels of the body, so `analyzeLoop` can keep only the `goto`s to labels
+  outside the loop.
 7. `contains`: Checks if a variable is in a list.
 
 ## src/CodeGen.cpp
@@ -380,35 +392,47 @@ It contains the code generation part of the tool that every technique uses.
 2. Writes the struct that every thread gets its own copy of. The members are
   copies of the actual variables.
 
+The type of every member comes from `typeText`, so it is written as in the
+source. If `typeText` can't do it, `declare` writes it the way Clang does.
+
 ### rewriteStmt
 
-Returns the text of a statement with the shared and private variables renamed.
+Returns the text of a statement on one line, with the shared and private
+variables renamed and the spaces of the original compiler.
 
-1. Uses its own temporary Rewriter, so the original file is not changed.
-2. Finds every use of a name in the statement and replaces the ones that are
-  shared or private variables.
-3. For a name inside a macro such as `assert(chunk)`, it replaces the name where
-  it is written in the file. The macro uses its argument twice, so every
-  position is replaced only once.
-4. The range of the statement ends right after its last word. Otherwise a
-  renamed variable at the end of a statement would be cut to its old length
-  (`x = x + up` would become `... + pd`).
+1. Finds every use of a name in the statement. For the shared and private
+  variables it remembers the position in the file and the new text
+  (`pd->chunk`, `(*sd->args)`). For a name inside a macro such as
+  `assert(chunk)` it finds the position where it is written in the file.
+2. Finds the positions of the binary operators, the unary operators and the
+  `)` of the casts with `OperatorCollector`.
+3. Reads the tokens of the statement from the file with Clang's lexer, without
+  expanding macros and without comments. The lexer gets the whole file and
+  starts at the statement, and the loop stops after its last token.
+4. Prints every token, or its new text if it is renamed, with a space before
+  it if `spaceBetween` says so.
 
 The `;` at the end of a statement is not part of it, so it is not in the text.
 
 ### The statement printer
 
-Three functions print the statements of the user in the original compiler's
+Four functions print the statements of the user in the original compiler's
 style. The structure is written by the tool, the expressions inside are copied
 with `rewriteStmt`, so the renaming still works and macros stay as written.
 
-- `printStmt`: prints one statement.
-- `printBlock`: prints the block of an `if`, `else`, `switch` or `case`: `{`,
-  the statements one tab deeper, `}`. If there was no block in the file
-  (`if (x) y = 1;`) it prints one around the single statement.
+- `printStmt`: prints one statement. 
+- `printBlock`: prints the block of an `if`, `else`, `switch`, `case`, `while`,
+  `for` or `do`: `{`, the statements one tab deeper, `}`. If there was no
+  block in the file (`if (x) y = 1;`) it prints one around the single
+  statement.
 - `stmtLines`: prints a list of statements with `printStmt`, and puts a blank
-  line between two statements if one of them is an `if`, `switch`, `case` or
-  block.
+  line between two statements if one of them is an `if`, `switch`, `case`, a
+  loop or a block.
+- `blockLines`: prints the statements of a `{ }` block like `stmtLines`, and
+  also prints the code of a stage pragma (`pragmaCode`) where the pragma is,
+  between two statements. A pragma inside a statement is printed when the
+  block of that statement is printed, so every pragma is printed once, at its
+  own depth. Without `pragmaCode` it is just `stmtLines`.
 
 `printStmt` is declared above `stmtLines`, because they call each other.
 
@@ -417,13 +441,36 @@ with `rewriteStmt`, so the renaming still works and macros stay as written.
 1. declare: Writes a variable declaration as text: a type plus a name. It asks
   Clang to write the type and then put the name where C needs it. Clang writes
   `*const`, the original compiler `* const`, so every `*const` is replaced.
-2. `RefCollector`: like `VarUseCollector`, but it keeps every use of a name
-  (the `DeclRefExpr`), because rewriteStmt needs its position.
-3. `contains`: Checks if a variable is in a list (shared or private).
-4. `loopName`: Returns `loop_N`, the start of every generated name.
-5. `needsSemicolon`: Checks if a statement needs a `;` after it.
-6. `isBlock`: Checks if a statement is an `if`, `switch`, `case`, `default` or
-  block, the statements that get a blank line before and after them.
+  It is only used when `typeText` can't write the type.
+2. `typeText`: Writes the type of a variable as in the source, without the
+  name. It goes through the pointers of the type (with their `const`) and
+  copies the base type from the file. For arrays, function pointers and
+  types from a macro it returns "".
+3. `RefCollector`: Keeps every use of a name (the `DeclRefExpr`), because
+  `rewriteStmt` needs its position.
+4. `OperatorCollector`: collects the positions of the binary operators (also
+  the `?` and `:` of `a ? b : c`), the prefix and postfix unary operators and
+  the `)` of every cast in a statement.
+5. `offsets`: turns a list of locations into positions in the file. Locations
+  in other files (the inside of a macro from a header) are left out.
+6. `PrintedToken`: one token as it will be printed: its text, if it is a word,
+  and what the AST says about it.
+7. `spaceBetween`: decides if there is a space between two tokens. The first
+  rule that matches decides, so `- -x` keeps its space (`--x` would be a
+  decrement).
+8. `indentLines`: puts the indentation in front of every line of a text that
+  is not empty.
+9. `pragmaLines`: prints the code of every stage pragma between two positions,
+  with the blank line rule. The generated code counts like a statement: it
+  never ends with a block, and it starts with one if `startsWithBlock` says so.
+10. `renameNames`: renames the shared and private variables in a text that is
+  not a statement.
+11. `contains`: Checks if a variable is in a list (shared or private).
+12. `loopName`: Returns `loop_N`, the start of every generated name.
+13. `needsSemicolon`: Checks if a statement needs a `;` after it.
+14. `isBlock`: Checks if a statement is an `if`, `switch`, `case`, `default`,
+  a loop or a block, the statements that get a blank line before and after
+  them.
 
 ## src/LBPPCodeGen.cpp
 
@@ -446,8 +493,15 @@ works is in [lbpp.md](lbpp.md).
 It contains the `static` code generation part of the tool. How the technique
 works is in [static.md](static.md).
 
-- `generateStaticFunc`: writes `loop_N_func`.
-- `generateStaticChunkedFunc`: writes `loop_N_chunked_func`.
+- `generateStaticFunc`: writes `loop_N_func`. It makes the code of every stage
+  pragma (`next_stage_id` + 1 or the argument, `staticsched_update_stage_id`,
+  and `staticsched_proceed` for a dependent stage) and prints the whole loop
+  body with `blockLines`.
+- `generateStaticChunkedFunc`: writes `loop_N_chunked_func`. The `switch` has
+  a `case` for the loop condition and one for every stage pragma. The code of
+  a stage pragma saves where the iteration stopped, goes on with the next
+  iteration of the chunk, and has the labels to jump back to. It starts with
+  an `if`, so `startsWithBlock` is set.
 - `generateStaticSetupDecls`: the same declarations as LBPP's, with the Static
   state (`loop_N_staticsched`) instead of the LBPP state.
 - `generateStaticSetupCode`: the same as LBPP's, but it calls
@@ -468,19 +522,26 @@ works is in [psdswp.md](psdswp.md).
     function, plain or chunked.
 - `generatePSDSWPSetupDecls`: the same declarations as LBPP's, with the PSDSWP
   state (`loop_N_psdswp`), and the lists `pattern`, `local_threads` and
-  `executed_func` with one entry for every stage.
+  `executed_func` with one entry for every stage. If two parallel stages come
+  in a row, also the loop counter `loop_N_j` for the setup code.
 - `generatePSDSWPSetupCode`: the same as LBPP's, but it calls
   `psdswp_initialize` with the total number of threads, the queue size, the
-  number of stages and the lists, and `psdswp_release_memory`.
+  number of stages and the lists, and `psdswp_release_memory`. For every
+  parallel stage right after another parallel stage, it then creates the
+  queues that `psdswp_initialize` leaves `NULL`: one pair (`[0]`, `[1]`) for
+  every thread of the stage.
 
 Helpers:
 
 1. `isParallel`: Checks if a stage is parallel.
-2. `inputQueue`, `outputQueue`: the queue a stage reads from and writes to.
+2. `parallelAfterParallel`: Checks if a stage is parallel and the stage before
+  it is parallel too. Such a stage reads the output queue of the thread with
+  the same number in the stage before.
+3. `inputQueue`, `outputQueue`: the queue a stage reads from and writes to.
   They depend on whether the stage and the stage before or after it are
   parallel.
-3. `enqueueLines`: the lines that pass a task on to the next stage.
-4. `terminateOutput`: the lines that terminate the output queues at the end.
+4. `enqueueLines`: the lines that pass a task on to the next stage.
+5. `terminateOutput`: the lines that terminate the output queues at the end.
 
 ## src/URTSCodeGen.cpp
 

@@ -16,6 +16,14 @@ std::string stmtLines(const std::vector<clang::Stmt *> &stmts, size_t first,
                       const std::string &privateAccess,
                       clang::ASTContext &context);
 
+std::string blockLines(clang::CompoundStmt *block, const std::string &indent,
+                       const ProteasLoop &info,
+                       const std::string &privateAccess,
+                       clang::ASTContext &context);
+
+std::string renameNames(const ProteasLoop &info, const std::string &text,
+                        const std::string &privateAccess);
+
 std::string loopName(int loopId);
 
 bool isBlock(clang::Stmt *stmt);

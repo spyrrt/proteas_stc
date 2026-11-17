@@ -31,6 +31,9 @@ std::string generateLBPPFunc(const ProteasLoop &info, int loopId,
       ");\n\n"
       "\t\t\tif (lbpp->loop_condition)\n\t\t\t{\n"
       "\t\t\t\tloop_condition = 1;\n" +
+      (info.stages[0].stmts.size() > 1 && isBlock(info.stages[0].stmts[1])
+           ? "\n"
+           : "") +
       stmtLines(info.stages[0].stmts, 1, "\t\t\t\t", info, "pd->", context) +
       "\t\t\t}\n\t\t}\n\n"
       "\t\tlbpp_token_synchronization_release(&lbpp->ts, 0);\n\n";
@@ -41,14 +44,24 @@ std::string generateLBPPFunc(const ProteasLoop &info, int loopId,
     const Stage &stage = info.stages[i];
     bool sequential = stage.type == StageType::Sequential;
     std::string id = std::to_string(token);
-    if (i > 1)
-      code += "\n";
+    if (i > 1) {
+      const Stage &before = info.stages[i - 1];
+      if (before.type == StageType::Sequential ||
+          isBlock(before.stmts.back()) ||
+          (!sequential && isBlock(stage.stmts.front())))
+        code += "\n";
+    }
 
-    if (sequential)
+    if (sequential) {
       code += "\t\t\tlbpp_token_synchronization_acquire(&lbpp->ts, lbpp, " +
               id + ", thread.id);\n";
+      if (isBlock(stage.stmts.front()))
+        code += "\n";
+    }
     code += stmtLines(stage.stmts, 0, "\t\t\t", info, "pd->", context);
     if (sequential) {
+      if (isBlock(stage.stmts.back()))
+        code += "\n";
       code +=
           "\t\t\tlbpp_token_synchronization_release(&lbpp->ts, " + id + ");\n";
       token++;

@@ -50,6 +50,8 @@ class JumpCollector : public RecursiveASTVisitor<JumpCollector> {
 
 public:
   std::vector<Stmt *> jumps;
+  std::vector<GotoStmt *> gotos;
+  std::vector<LabelDecl *> labels;
 
   bool TraverseStmt(Stmt *stmt) { return BaseType::TraverseStmt(stmt); }
 
@@ -85,7 +87,11 @@ public:
     return true;
   }
   bool VisitGotoStmt(GotoStmt *stmt) {
-    jumps.push_back(stmt);
+    gotos.push_back(stmt);
+    return true;
+  }
+  bool VisitLabelStmt(LabelStmt *stmt) {
+    labels.push_back(stmt->getDecl());
     return true;
   }
 };
@@ -183,6 +189,28 @@ ProteasLoop analyzeLoop(WhileStmt *loop,
   if (!compound)
     return result;
 
+  result.loopBody = compound;
+
+  for (const ProteasPragma &pragma : pragmas) {
+    if (!sm.isBeforeInTranslationUnit(compound->getLBracLoc(), pragma.loc) ||
+        !sm.isBeforeInTranslationUnit(pragma.loc, compound->getRBracLoc()))
+      continue;
+
+    for (const ProteasClause &clause : pragma.clauses) {
+      if (!isStageClause(pragma.technique, clause.name))
+        continue;
+
+      StagePragma stagePragma;
+      stagePragma.loc = pragma.loc;
+      if (clause.name == "dependent" || clause.name == "sequential")
+        stagePragma.type = StageType::Sequential;
+      else
+        stagePragma.type = StageType::Parallel;
+      if (!clause.args.empty())
+        stagePragma.argument = clause.args[0];
+      result.stagePragmas.push_back(stagePragma);
+    }
+  }
   SourceLocation prev = compound->getLBracLoc();
   for (Stmt *stmt : compound->body()) {
     SourceLocation loc = fileLoc(stmt, sm);
@@ -209,7 +237,8 @@ ProteasLoop analyzeLoop(WhileStmt *loop,
       SourceLocation begin = fileLoc(stmt, sm);
       SourceLocation end = sm.getExpansionLoc(stmt->getEndLoc());
       if (sm.isBeforeInTranslationUnit(begin, pragma.loc) &&
-          sm.isBeforeInTranslationUnit(pragma.loc, end))
+          sm.isBeforeInTranslationUnit(pragma.loc, end) &&
+          pragma.technique != "static")
         result.nestedStagePragmas.push_back(pragma.loc);
     }
   }
@@ -217,6 +246,11 @@ ProteasLoop analyzeLoop(WhileStmt *loop,
   JumpCollector jumps;
   jumps.TraverseStmt(compound);
   result.jumps = jumps.jumps;
+  for (GotoStmt *jump : jumps.gotos) {
+    if (std::find(jumps.labels.begin(), jumps.labels.end(), jump->getLabel()) ==
+        jumps.labels.end())
+      result.jumps.push_back(jump);
+  }
 
   for (size_t i = 0; i < result.stages.size(); i++) {
     VarDeclCollector declared;

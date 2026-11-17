@@ -39,10 +39,15 @@
   misspelled stage keyword doesn't start a new stage.
 - Proteas loops are not nested inside each other, and a proteas loop is directly
   in the function body, not inside another statement such as an `if`.
-- The stage pragmas are directly in the loop body. Static allows them inside an
-  `if` or a loop in the body, but the tool doesn't support that yet.
+- The stage pragmas are directly in the loop body. For `static` they can be
+  anywhere in the loop body.
+- - for `static` a stage pragma can have an argument, a private variable with
+    the number of the stage: `dependent(stage)`
 - The loop body doesn't leave the loop with `break`, `continue`, `return` or
-  `goto`. A `break` or `continue` inside a loop or `switch` of the body is fine.
+  `goto`. A `break` or `continue` inside a loop or `switch` of the body, and a
+  `goto` to a label inside the loop body, are fine.
+- - the original compiler copies this `break`, but then the generated code
+    hangs or gives a wrong result.
 - A variable that is used in more than one stage is declared before the loop
   and listed in `private(...)`.
 - `#define` lines are outside functions.
@@ -76,8 +81,8 @@ For every `while` loop with proteas pragmas directly above it, the tool checks:
 6. `num_threads(...)` is given. Otherwise it prints an error.
 7. `chunk_size(...)` is given. Otherwise it prints an error.
 8. The loop body is a `{ }` block. Otherwise it prints an error.
-9. There is no stage pragma inside an `if` or a loop of the body. Otherwise it
-  prints an error.
+9. There is no stage pragma inside an `if` or a loop of the body (not for
+  `static`). Otherwise it prints an error.
 10. There is no `break`, `continue`, `return` or `goto` that leaves the loop.
   Otherwise it prints an error.
 11. No variable declared in one stage is used in another stage. Otherwise it
@@ -86,12 +91,10 @@ For every `while` loop with proteas pragmas directly above it, the tool checks:
 13. `buffer_size(...)` is given (only `urts`). Otherwise it prints an error.
 14. The loop has at least one stage pragma (only `psdswp`). Otherwise it prints
   an error.
-15. There are no two parallel stages in a row (only `psdswp`). Otherwise it
-  prints an error.
-16. `num_threads(...)` doesn't use a local variable of the function (only
+15. `num_threads(...)` doesn't use a local variable of the function (only
   `psdswp` and `urts`). Otherwise it prints an error.
 
-If 2 or any of 4-16 fails, no code is generated for that loop and it is left
+If 2 or any of 4-15 fails, no code is generated for that loop and it is left
 unchanged. The other loops of the file are still transformed. The messages look
 like `input.c:11: error: ...` and `input.c:24: warning: ...`.
 
@@ -105,52 +108,36 @@ For the preprocessor lines of the file, the tool checks:
 The output is the whole input file printed again in the style of the original
 compiler, so that `diff` with the expected output prints nothing:
 
-- at the top: the CPU affinity block, `time.h`, `sys/time.h`, `stdio.h`,
-  `stdlib.h`, `unistd.h`, `proteas_rts.h` and the technique header if the file
-  doesn't include them already, then the file's own `#include` lines,
-  without blank lines
-- then every `#define`, declaration and function of the file, in file order,
-  with one blank line between them
-- - `#define` lines and declarations (global variables, `struct`, `typedef`,
-    prototypes) are copied as they are written
-- - functions are printed again: `{` on its own line, tabs, and the statements
-    in the original compiler's style
-- - the generated structs and functions of a loop go above its function
-- comments are not copied
-- `#if`, `#ifdef` and `#ifndef` are not copied. Clang only keeps the code that
-  is compiled, so only that code is in the output.
+- at the top: the CPU affinity block and the headers that the generated code
+  needs (`proteas_rts.h`, the technique header, ...) if the file doesn't
+  include them already, then the file's own `#include` lines
+- then every `#define`, declaration and function of the file, in file order.
+  `#define` lines and declarations are copied as they are written, functions
+  are printed again.
+- the generated structs and functions of a loop go above its function
+- the statements of the user are printed in the style of the original
+  compiler: every `if`, `else`, `switch`, `case`, `while`, `for` and `do` gets
+  a `{ }` block, and expressions get the same spaces as in the original.
+  Macros such as `assert(...)` stay as written.
+- - the example files have no `do ... while` in the user's code, so it is
+    printed like the ones the original compiler generates (`do`, the block,
+    `while (...);`)
+- comments, `#if`, `#ifdef` and `#ifndef` are not copied.
 
-The statements of the user are printed like this:
+Known differences from the expected output:
 
-- the lines `if (...)`, `else`, `switch (...)`, `case ...:` and `default:` end
-  with a space, and their block is on the next lines: `{`, the statements one
-  tab deeper, `}`
-- the block is always printed. The statement after a `case` is also put in
-  a block.
-- there is a blank line between two statements if one of them is an `if`,
-  `switch`, `case` or a block
-- expressions are copied as they are written, with the shared and private
-  variables renamed. Macros such as `assert(...)` and `NULL` stay as written.
-
-The example files don't have these, so they are guesses for now:
-
-- `else if` is printed as an `if` inside the block of the `else`
-- `while`, `for` and `do` in the user's code are copied as they are written
-- types in the generated structs are written the way Clang writes them
-  (`unsigned long`).
-
-Known difference from the expected output:
-
-- in the URTS function of the example, the line between the declarations of
-  the function and the setup code has one tab in the expected output. The tool
-  prints an empty line there.
+- after the local declarations at the start of a function, the expected
+  output sometimes has a line with only a tab where the tool prints an empty
+  line or nothing. Only `diff` shows it.
+- pbzip2 leaves the loop with `break` in stage 0. The tool prints an error
+  and leaves these loops unchanged. The original compiler transforms them.
 
 ## Techniques
 
 | Technique | Status | Details |
 | --- | --- | --- |
 | LBPP | done | [docs/lbpp.md](docs/lbpp.md) |
-| Static | in progress | [docs/static.md](docs/static.md) |
+| Static | done | [docs/static.md](docs/static.md) |
 | PSDSWP | done | [docs/psdswp.md](docs/psdswp.md) |
 | URTS | done | [docs/urts.md](docs/urts.md) |
 | Pipelight, Pipelite | not yet | |

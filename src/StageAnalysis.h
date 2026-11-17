@@ -14,8 +14,14 @@
 enum class StageType { Sequential, Parallel };
 
 struct Stage {
-  StageType type;
+  StageType type = StageType::Sequential;
   std::vector<clang::Stmt *> stmts;
+};
+
+struct StagePragma {
+  StageType type = StageType::Sequential;
+  clang::SourceLocation loc;
+  std::string argument;
 };
 
 struct ProteasLoop {
@@ -27,9 +33,13 @@ struct ProteasLoop {
   std::vector<std::string> sharedNames;
   std::vector<std::string> privateNames;
 
-  // nullptr if var is not found
   std::vector<clang::VarDecl *> sharedVars;
   std::vector<clang::VarDecl *> privateVars;
+
+  clang::CompoundStmt *loopBody = nullptr;
+  std::vector<StagePragma> stagePragmas;
+  std::vector<std::string> pragmaCode;
+  bool startsWithBlock = false;
 
   std::vector<clang::SourceLocation> nestedStagePragmas;
   std::vector<clang::Stmt *> jumps;

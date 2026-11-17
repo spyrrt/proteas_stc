@@ -25,6 +25,11 @@
 - - in the total number of threads, `num_threads(...)` is put in parentheses if
     it is not just a name or a number, otherwise an expression such as
     `n > 2 ? 2 : n` would be read wrongly (`1 + n > 2 ? ...`)
+- Two parallel stages in a row: thread 0 of the first stage passes its tasks
+  only to thread 0 of the second stage, thread 1 only to thread 1, ...
+  The runtime doesn't create queues for the second stage, so the setup code
+  creates them. The example files don't have this case, so this code is our
+  own.
 
 ## Checks
 
@@ -32,8 +37,6 @@
 - The loop must have at least one stage pragma. With only the loop condition,
   `func0` would pass every task to a queue that the runtime does not create,
   and the program would crash.
-- There can't be two parallel stages in a row. The runtime creates no queue
-  between them, so the second one could not get its tasks.
 - `num_threads(...)` can't use a local variable of the function. It is also
   copied into `local_threads`, which is declared at the start of the function,
   before the local variables, so the output would not compile.
