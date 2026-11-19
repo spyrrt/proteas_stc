@@ -30,13 +30,3 @@
   before the local variables, so the output would not compile.
 
 If one of them fails, no code is generated and the loop is left unchanged.
-
-## Things to know
-
-- A loop with only the loop condition (no stage pragma) works: `func0` is then
-  also the last stage, so it releases the slot. The example files don't have
-  such a loop, so this output is a guess. In PSDSWP it is an error.
-- Two parallel stages in a row work, unlike in PSDSWP.
-- Even `buffer_size(1)` gives correct results, but then only one task is in the
-  loop at a time.
-- Like in PSDSWP, the output of two sequential stages can be mixed.

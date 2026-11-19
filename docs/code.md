@@ -420,7 +420,7 @@ Four functions print the statements of the user in the original compiler's
 style. The structure is written by the tool, the expressions inside are copied
 with `rewriteStmt`, so the renaming still works and macros stay as written.
 
-- `printStmt`: prints one statement. 
+- `printStmt`: prints one statement.
 - `printBlock`: prints the block of an `if`, `else`, `switch`, `case`, `while`,
   `for` or `do`: `{`, the statements one tab deeper, `}`. If there was no
   block in the file (`if (x) y = 1;`) it prints one around the single
@@ -562,3 +562,40 @@ Helpers:
 1. `isParallel`: Checks if a stage is parallel.
 2. `bufferAction`: the line that passes a task on: `urts_buffer_write` to the
   next stage, or `urts_buffer_release` in the last stage.
+
+## src/PipelightCodeGen.cpp
+
+It contains the `pipelight` code generation part of the tool. How the
+technique works is in [pipelight.md](pipelight.md).
+
+- `generatePipelightFuncs`, `generatePipelightChunkedFuncs`: one function for
+  every group, with `generatePipelightFunc`.
+- `generatePipelightSetupDecls`: the CPU affinity block, the Pipelight state
+  (`loop_N_pipelight`), `decoupled_local_threads` and `executed_func` with one
+  entry for every group.
+- `generatePipelightSetupCode`: calls `pipelight_initialize` with the total
+  number of threads, the chunk size, the number of sequential stages and the
+  number of groups, fills in the shared data struct, starts and joins the
+  threads and calls `pipelight_release_memory`.
+
+Helpers:
+
+1. `isParallel`: Checks if a stage is parallel.
+2. `groupStarts`: the first stage of every group. A group starts at stage 0
+  and at every sequential stage that comes after a parallel one.
+3. `groupEnd`: the stage after the last stage of a group (the start of the
+  next group, or the number of stages).
+4. `threadsText`: `num_threads(...)`, in parentheses if it is not just a name or
+  a number.
+5. `groupThreads`: the threads of some stages as text: 1 for a sequential
+  stage, `num_threads` for a parallel one (`1 + 1 + num_threads`).
+6. `ticketNum`: the ticket of a sequential stage (the number of sequential
+  stages before it).
+7. `stagesCode`: the stages of a group, with the ticket lines around every
+  sequential stage. In the chunked version every stage is in a `for` loop.
+8. `taskEnd`: the end of a group: the task is put in the list of the next
+  group, or freed in the last group.
+9. `generatePipelightFunc`: one function of a group. The first group allocates
+  the task, takes a ticket and evaluates the loop condition. The other groups
+  take the tasks from the list of the group before. A group with only one
+  thread doesn't need the tickets.

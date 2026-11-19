@@ -10,7 +10,7 @@ using namespace clang;
 
 static bool knownClause(const std::string &technique, const std::string &name) {
   if (technique != "lbpp" && technique != "static" && technique != "psdswp" &&
-      technique != "urts")
+      technique != "urts" && technique != "pipelight")
     return true;
   if (technique == "psdswp" && name == "queue_size")
     return true;

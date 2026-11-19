@@ -2,6 +2,7 @@
 #include "CodeGen.h"
 #include "LBPPCodeGen.h"
 #include "PSDSWPCodeGen.h"
+#include "PipelightCodeGen.h"
 #include "StageAnalysis.h"
 #include "StaticCodeGen.h"
 #include "URTSCodeGen.h"
@@ -169,7 +170,8 @@ void ProteasASTVisitor::transformLoop(const FoundLoop &found) {
   if (loopPragmas[0].technique != "lbpp" &&
       loopPragmas[0].technique != "static" &&
       loopPragmas[0].technique != "psdswp" &&
-      loopPragmas[0].technique != "urts") {
+      loopPragmas[0].technique != "urts" &&
+      loopPragmas[0].technique != "pipelight") {
     llvm::errs() << where << ": warning: technique '"
                  << loopPragmas[0].technique
                  << "' is not supported, loop left unchanged\n";
@@ -217,6 +219,15 @@ void ProteasASTVisitor::transformLoop(const FoundLoop &found) {
 
   ASTContext &context = function->getASTContext();
   codeBefore[function] += generateDataStructs(info, loopId, context);
+  if (loopPragmas[0].technique == "pipelight") {
+    codeBefore[function] += generatePipelightFuncs(info, loopId, context);
+    codeBefore[function] +=
+        generatePipelightChunkedFuncs(info, loopId, context);
+    setupDecls[function] += generatePipelightSetupDecls(info, loopId);
+    loopCode[loop] = generatePipelightSetupCode(info, loopId);
+    headers.insert("#include <pipelight.h>");
+    return;
+  }
   if (loopPragmas[0].technique == "urts") {
     codeBefore[function] += generateURTSFuncs(info, loopId, context);
     codeBefore[function] += generateURTSChunkedFuncs(info, loopId, context);

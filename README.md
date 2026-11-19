@@ -8,7 +8,8 @@
 ## Assumptions about the pragmas
 
 - Every pragma has the form `#pragma proteas <technique> <clause> <clause> ...`.
-- Only the `lbpp`, `static`, `psdswp` and `urts` techniques are transformed.
+- Only the `lbpp`, `static`, `psdswp`, `urts` and `pipelight` techniques are
+  transformed.
 - The loop is a `while` loop. For any other loop with proteas pragmas it prints
   a warning that no while loop was found, and the loop is left unchanged.
 - The loop pragmas (`num_threads`, `chunk_size`, `shared`, `private`) are on the
@@ -72,8 +73,9 @@ For every `while` loop with proteas pragmas directly above it, the tool checks:
 1. The technique is one of the six Proteas techniques. Otherwise it prints a
   warning that the technique is unknown and leaves the loop unchanged.
 2. The loop is directly in the function body. Otherwise it prints an error.
-3. The technique is `lbpp`, `static`, `psdswp` or `urts`. Otherwise it prints a
-  warning that it is not supported and leaves the loop unchanged.
+3. The technique is `lbpp`, `static`, `psdswp`, `urts` or `pipelight`.
+  Otherwise it prints a warning that it is not supported and leaves the loop
+  unchanged.
 4. Every name in `shared(...)` and `private(...)` is a variable that the loop
   uses. Otherwise it prints an error.
 5. No variable is in both `shared(...)` and `private(...)`. Otherwise it prints
@@ -140,7 +142,8 @@ Known differences from the expected output:
 | Static | done | [docs/static.md](docs/static.md) |
 | PSDSWP | done | [docs/psdswp.md](docs/psdswp.md) |
 | URTS | done | [docs/urts.md](docs/urts.md) |
-| Pipelight, Pipelite | not yet | |
+| Pipelight | done | [docs/pipelight.md](docs/pipelight.md) |
+| Pipelite | not yet | |
 
 ## Source files
 

@@ -42,9 +42,3 @@
   before the local variables, so the output would not compile.
 
 If one of them fails, no code is generated and the loop is left unchanged.
-
-## Things to know
-
-- Two sequential stages run in different threads at the same time, so the
-  output of two different stages can be mixed: the first stage can print for
-  iteration 5 before the second stage prints for iteration 4.
