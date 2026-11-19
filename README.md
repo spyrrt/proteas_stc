@@ -8,8 +8,6 @@
 ## Assumptions about the pragmas
 
 - Every pragma has the form `#pragma proteas <technique> <clause> <clause> ...`.
-- Only the `lbpp`, `static`, `psdswp`, `urts` and `pipelight` techniques are
-  transformed.
 - The loop is a `while` loop. For any other loop with proteas pragmas it prints
   a warning that no while loop was found, and the loop is left unchanged.
 - The loop pragmas (`num_threads`, `chunk_size`, `shared`, `private`) are on the
@@ -40,10 +38,10 @@
   misspelled stage keyword doesn't start a new stage.
 - Proteas loops are not nested inside each other, and a proteas loop is directly
   in the function body, not inside another statement such as an `if`.
-- The stage pragmas are directly in the loop body. For `static` they can be
-  anywhere in the loop body.
-- - for `static` a stage pragma can have an argument, a private variable with
-    the number of the stage: `dependent(stage)`
+- The stage pragmas are directly in the loop body. For `static` and `pipelite`
+  they can be anywhere in the loop body.
+- - for `static` and `pipelite` a stage pragma can have an argument, a private
+    variable with the number of the stage.
 - The loop body doesn't leave the loop with `break`, `continue`, `return` or
   `goto`. A `break` or `continue` inside a loop or `switch` of the body, and a
   `goto` to a label inside the loop body, are fine.
@@ -54,10 +52,9 @@
 - `#define` lines are outside functions.
 - The loops are numbered (`loop_N_...`) in the order the original compiler
   applies the transformations: pipelite, static, pipelight, lbpp, psdswp, urts.
-- - the loops of one technique are numbered in file order (the example files
-    have only one loop per technique, so this can't be checked yet)
+- - the loops of one technique are numbered in file order
 - - every loop of a known technique takes a number, even if it is not
-    transformed (not supported yet, or it has an error)
+    transformed
 
 ## Checks
 
@@ -73,9 +70,9 @@ For every `while` loop with proteas pragmas directly above it, the tool checks:
 1. The technique is one of the six Proteas techniques. Otherwise it prints a
   warning that the technique is unknown and leaves the loop unchanged.
 2. The loop is directly in the function body. Otherwise it prints an error.
-3. The technique is `lbpp`, `static`, `psdswp`, `urts` or `pipelight`.
-  Otherwise it prints a warning that it is not supported and leaves the loop
-  unchanged.
+3. The technique is `lbpp`, `static`, `psdswp`, `urts`, `pipelight` or
+  `pipelite`. Otherwise it prints a warning that it is not supported and
+  leaves the loop unchanged.
 4. Every name in `shared(...)` and `private(...)` is a variable that the loop
   uses. Otherwise it prints an error.
 5. No variable is in both `shared(...)` and `private(...)`. Otherwise it prints
@@ -84,7 +81,7 @@ For every `while` loop with proteas pragmas directly above it, the tool checks:
 7. `chunk_size(...)` is given. Otherwise it prints an error.
 8. The loop body is a `{ }` block. Otherwise it prints an error.
 9. There is no stage pragma inside an `if` or a loop of the body (not for
-  `static`). Otherwise it prints an error.
+  `static` and `pipelite`). Otherwise it prints an error.
 10. There is no `break`, `continue`, `return` or `goto` that leaves the loop.
   Otherwise it prints an error.
 11. No variable declared in one stage is used in another stage. Otherwise it
@@ -95,8 +92,9 @@ For every `while` loop with proteas pragmas directly above it, the tool checks:
   an error.
 15. `num_threads(...)` doesn't use a local variable of the function (only
   `psdswp` and `urts`). Otherwise it prints an error.
+16. `throttling(...)` is given (only `pipelite`). Otherwise it prints an error.
 
-If 2 or any of 4-15 fails, no code is generated for that loop and it is left
+If 2 or any of 4-16 fails, no code is generated for that loop and it is left
 unchanged. The other loops of the file are still transformed. The messages look
 like `input.c:11: error: ...` and `input.c:24: warning: ...`.
 
@@ -143,7 +141,7 @@ Known differences from the expected output:
 | PSDSWP | done | [docs/psdswp.md](docs/psdswp.md) |
 | URTS | done | [docs/urts.md](docs/urts.md) |
 | Pipelight | done | [docs/pipelight.md](docs/pipelight.md) |
-| Pipelite | not yet | |
+| Pipelite | done | [docs/pipelite.md](docs/pipelite.md) |
 
 ## Source files
 

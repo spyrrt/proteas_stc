@@ -328,7 +328,9 @@ static std::string pragmaLines(SourceLocation from, SourceLocation to,
       code += "\n";
     code += indentLines(info.pragmaCode[i], indent);
     first = false;
-    beforeIsBlock = false;
+    const std::string &text = info.pragmaCode[i];
+    beforeIsBlock =
+        text.size() >= 2 && text.compare(text.size() - 2, 2, "}\n") == 0;
   }
   return code;
 }

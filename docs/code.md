@@ -104,9 +104,9 @@ It can't handle:
 ### PragmaProteas helpers
 
 - `knownClause`: Checks if a clause name is one of the clauses of the
-  technique (`lbpp`, `static`, `psdswp`, `urts`). `queue_size` is only known
-  for `psdswp` and `buffer_size` only for `urts`. For unsupported techniques it
-  always says yes.
+  technique. `queue_size` is only known for `psdswp`, `buffer_size` only for
+  `urts` and `throttling` only for `pipelite`. For an unknown technique it
+  always returns true.
 - `isStageClause`: Check is a stage name is valid for the technique.
 
 ## src/ASTVisitor.h
@@ -193,9 +193,7 @@ Transforms one loop, with the number in `loopId`. Step by step:
 2. Saves the loop as it is written, with its pragmas, in `loopCode`. This
   happens before the other checks, so a loop that is not transformed (other
   technique, or an error) is printed as it was.
-3. Checks the technique. Only `lbpp`, `static`, `psdswp` and `urts` are
-  supported: for any other technique it prints a warning and leaves the loop
-  unchanged.
+3. Checks the technique.
 4. Analyzes the loop, which gives back a `ProteasLoop` with the stages, clauses
   and variables.
 5. Checks for errors. Every name in shared/private must match a variable that the
@@ -203,12 +201,13 @@ Transforms one loop, with the number in `loopId`. Step by step:
   if the loop doesn't use it). A name that wasn't found is stored as nullptr.
   No name can be in both shared and private.
   `num_threads` and `chunk_size` must be given, and the loop body must be a
-  `{ }` block. The body must have no stage pragma inside an `if` or a loop, no
-  jump out of the loop, and no variable declared in one stage and used in
-  another. Then come the checks of the technique: `queue_size` and at least
-  one stage pragma for `psdswp`, `buffer_size` for `urts`, and no local
-  variable in `num_threads` for both. If anything is wrong, the errors are
-  printed and no code is generated for this loop, because generating code
+  `{ }` block. The body must have no stage pragma inside an `if` or a loop
+  (except for `static` and `pipelite`), no jump out of the loop, and no
+  variable declared in one stage and used in another. Then come the checks of
+  the technique: `queue_size` and at least one stage pragma for `psdswp`,
+  `buffer_size` for `urts`, no local variable in `num_threads` for both, and
+  `throttling` for `pipelite`. If anything is wrong, the errors are printed
+  and no code is generated for this loop, because generating code
   with a nullptr, a missing clause or a body without braces would crash
   proteas_stc, produce invalid C or lose the body. The messages start with the
   file name and line, like `input.c:11: error: ...`.
@@ -277,8 +276,8 @@ The pragmas must be directly above the loop, with no blank lines in between.
 ### Helpers (ASTVisitor)
 
 1. `clauseGiven`: Checks that a clause (`num_threads`, `chunk_size`,
-  `queue_size` or `buffer_size`) was given. If its value is empty, it prints an
-  error.
+  `queue_size`, `buffer_size` or `throttling`) was given. If its value is
+  empty, it prints an error.
 2. `allVarsFound`: Checks that every name in shared/private was matched to a
   real variable. For any name whose variable is `nullptr`, it prints an error.
 3. `notBoth`: Checks that no name is in both shared and private. For every name
@@ -304,8 +303,8 @@ It describes everything the tool knows about one proteas loop after analyzing it
   the body into groups of statements.
 - `ProteasLoop`: everything the tool knows about one proteas loop.
 - - `stages`: all the stages in order (stages\[0\] is always the loop condition)
-- - `numThreads`, `chunkSize`, `queueSize`, `bufferSize`: they're strings
-    because the value can be a variable name
+- - `numThreads`, `chunkSize`, `queueSize`, `bufferSize`, `throttling`:
+    they're strings because the value can be a variable name
 - - `sharedNames`, `privateNames`: they're needed for error messages
 - - `sharedVars`, `privateVars`: the real variables (VarDecl *). They're in the
     same order as the names. If a name wasn't found, its entry is `nullptr`.
@@ -315,7 +314,7 @@ It describes everything the tool knows about one proteas loop after analyzing it
 - - `pragmaCode`, `startsWithBlock`: the code printed in place of every stage
     pragma, and if that code starts with a block. They're empty in
     `analyzeLoop`. A generator fills them in a copy of the `ProteasLoop`
-    (only Static).
+    (only Static and Pipelite).
 - - `nestedStagePragmas`, `jumps`, `crossStageVars`: what the body checks
     found. They're printed as errors in `ASTVisitor.cpp`.
 
@@ -341,7 +340,7 @@ ProteasLoop "result sheet", plus the small helpers it uses.
 5. Saves the loop body and every stage pragma in it (`stagePragmas`).
 6. Finds the stage pragmas that are inside a statement of the body (an `if` or
   a loop). They are between the start and the end of that statement, so step 4
-  didn't see them. Not for `static`, which allows them.
+  didn't see them. Not for `static` and `pipelite`, which allow them.
 7. Finds the jumps that leave the loop. A `goto` to a label inside the loop
   body doesn't leave it.
 8. Finds the variables that are declared in one stage and used in another.
@@ -462,7 +461,8 @@ with `rewriteStmt`, so the renaming still works and macros stay as written.
   is not empty.
 9. `pragmaLines`: prints the code of every stage pragma between two positions,
   with the blank line rule. The generated code counts like a statement: it
-  never ends with a block, and it starts with one if `startsWithBlock` says so.
+  starts with a block if `startsWithBlock` says so, and ends with one if its
+  last line is `}`.
 10. `renameNames`: renames the shared and private variables in a text that is
   not a statement.
 11. `contains`: Checks if a variable is in a list (shared or private).
@@ -599,3 +599,25 @@ Helpers:
   the task, takes a ticket and evaluates the loop condition. The other groups
   take the tasks from the list of the group before. A group with only one
   thread doesn't need the tickets.
+
+## src/PipeliteCodeGen.cpp
+
+It contains the `pipelite` code generation part of the tool. How the technique
+works is in [pipelite.md](pipelite.md).
+
+- `generatePipeliteFunc`, `generatePipeliteChunkedFunc`: the same as Static's,
+  but a dependent stage pragma suspends the iteration instead of waiting, and
+  the end of the body is followed by `suspendBlock`.
+- `generatePipeliteSetupDecls`: the same as Static's, with the Pipelite state
+  (`loop_N_pipelite`).
+- `generatePipeliteSetupCode`: the same as Static's, but it calls
+  `pipelite_initialize` with the throttling value, and
+  `pipelite_release_memory`.
+
+Helpers:
+
+1. `resumeSwitch`: the `switch` on `stage_sign` that jumps back to the stage
+  pragma where an iteration stopped. It has a `case` for the loop condition
+  and for every dependent stage pragma.
+2. `suspendBlock`: the code after the loop body: complete the iteration, or
+  suspend it and try once more with `resumeSwitch`.

@@ -30,6 +30,7 @@ struct ProteasLoop {
   std::string chunkSize;
   std::string queueSize;
   std::string bufferSize;
+  std::string throttling;
   std::vector<std::string> sharedNames;
   std::vector<std::string> privateNames;
 

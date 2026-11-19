@@ -3,6 +3,7 @@
 #include "LBPPCodeGen.h"
 #include "PSDSWPCodeGen.h"
 #include "PipelightCodeGen.h"
+#include "PipeliteCodeGen.h"
 #include "StageAnalysis.h"
 #include "StaticCodeGen.h"
 #include "URTSCodeGen.h"
@@ -171,7 +172,8 @@ void ProteasASTVisitor::transformLoop(const FoundLoop &found) {
       loopPragmas[0].technique != "static" &&
       loopPragmas[0].technique != "psdswp" &&
       loopPragmas[0].technique != "urts" &&
-      loopPragmas[0].technique != "pipelight") {
+      loopPragmas[0].technique != "pipelight" &&
+      loopPragmas[0].technique != "pipelite") {
     llvm::errs() << where << ": warning: technique '"
                  << loopPragmas[0].technique
                  << "' is not supported, loop left unchanged\n";
@@ -189,6 +191,7 @@ void ProteasASTVisitor::transformLoop(const FoundLoop &found) {
   bool bodyOK = isa<CompoundStmt>(loop->getBody());
   bool psdswpOK = true;
   bool urtsOK = true;
+  bool pipeliteOK = true;
   bool localThreadsOK = true;
 
   if (loopPragmas[0].technique == "psdswp" ||
@@ -210,15 +213,29 @@ void ProteasASTVisitor::transformLoop(const FoundLoop &found) {
     urtsOK = bufferOK;
   }
 
+  if (loopPragmas[0].technique == "pipelite") {
+    bool throttlingOK = clauseGiven(info.throttling, "throttling", where);
+    pipeliteOK = throttlingOK;
+  }
+
   if (!bodyOK)
     llvm::errs() << where << ": error: the loop body must be a { } block\n";
 
   if (!loopBodyOK || !sharedOK || !privateOK || !bothOK || !threadsOK ||
-      !chunkOK || !psdswpOK || !urtsOK || !bodyOK || !localThreadsOK)
+      !chunkOK || !psdswpOK || !urtsOK || !pipeliteOK || !bodyOK ||
+      !localThreadsOK)
     return;
 
   ASTContext &context = function->getASTContext();
   codeBefore[function] += generateDataStructs(info, loopId, context);
+  if (loopPragmas[0].technique == "pipelite") {
+    codeBefore[function] += generatePipeliteFunc(info, loopId, context);
+    codeBefore[function] += generatePipeliteChunkedFunc(info, loopId, context);
+    setupDecls[function] += generatePipeliteSetupDecls(info, loopId);
+    loopCode[loop] = generatePipeliteSetupCode(info, loopId);
+    headers.insert("#include <pipelite.h>");
+    return;
+  }
   if (loopPragmas[0].technique == "pipelight") {
     codeBefore[function] += generatePipelightFuncs(info, loopId, context);
     codeBefore[function] +=

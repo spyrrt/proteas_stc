@@ -189,8 +189,8 @@ std::string generateStaticChunkedFunc(const ProteasLoop &info, int loopId,
           ")))\n"
           "\t\t\t{\n";
 
-  ProteasLoop loopWithPragmas = info;
-  loopWithPragmas.startsWithBlock = true;
+  ProteasLoop infoWithPragmas = info;
+  infoWithPragmas.startsWithBlock = true;
   for (size_t i = 0; i < info.stagePragmas.size(); i++) {
     const StagePragma &pragma = info.stagePragmas[i];
     std::string s = std::to_string(i + 2);
@@ -226,10 +226,10 @@ std::string generateStaticChunkedFunc(const ProteasLoop &info, int loopId,
               "staticsched_proceed(staticsched, "
               "tasklet->next_stage_id[tasklet->c], thread.id);\n\n";
     next += "chunked_stage_" + s + "_" + id + ":\n;\n";
-    loopWithPragmas.pragmaCode.push_back(next);
+    infoWithPragmas.pragmaCode.push_back(next);
   }
   code +=
-      blockLines(info.loopBody, "\t\t\t\t", loopWithPragmas, access, context);
+      blockLines(info.loopBody, "\t\t\t\t", infoWithPragmas, access, context);
 
   SourceManager &sm = context.getSourceManager();
   bool lastIsBlock = false;

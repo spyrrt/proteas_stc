@@ -163,6 +163,8 @@ ProteasLoop analyzeLoop(WhileStmt *loop,
         result.queueSize = clause.args[0];
       } else if (clause.name == "buffer_size" && !clause.args.empty()) {
         result.bufferSize = clause.args[0];
+      } else if (clause.name == "throttling" && !clause.args.empty()) {
+        result.throttling = clause.args[0];
       } else if (clause.name == "shared") {
         for (const std::string &name : clause.args)
           result.sharedNames.push_back(name);
@@ -238,7 +240,7 @@ ProteasLoop analyzeLoop(WhileStmt *loop,
       SourceLocation end = sm.getExpansionLoc(stmt->getEndLoc());
       if (sm.isBeforeInTranslationUnit(begin, pragma.loc) &&
           sm.isBeforeInTranslationUnit(pragma.loc, end) &&
-          pragma.technique != "static")
+          pragma.technique != "static" && pragma.technique != "pipelite")
         result.nestedStagePragmas.push_back(pragma.loc);
     }
   }
