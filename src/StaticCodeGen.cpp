@@ -1,6 +1,7 @@
 #include "StaticCodeGen.h"
 #include "CodeGen.h"
 #include "StageAnalysis.h"
+#include "StmtPrinter.h"
 #include <string>
 
 using namespace clang;
@@ -28,8 +29,7 @@ std::string generateStaticFunc(const ProteasLoop &info, int loopId,
           "\t\tpd = (" +
           privateType + " *) tasklet->pd;\n\n";
 
-  std::string condition =
-      rewriteStmt(info.stages[0].stmts[0], info, "pd->", context);
+  std::string condition = stmtText(info.condition, info, "pd->", context);
 
   ProteasLoop infoWithPragmas = info;
   for (const StagePragma &pragma : info.stagePragmas) {
@@ -48,16 +48,16 @@ std::string generateStaticFunc(const ProteasLoop &info, int loopId,
     infoWithPragmas.pragmaCode.push_back(next);
   }
 
-  code +=
-      "\t\tstaticsched_proceed(staticsched, 1, thread.id);\n\n"
-      "\t\tif (staticsched->loop_condition)\n"
-      "\t\t{\n"
-      "\t\t\tif ((staticsched->loop_condition = (" +
-      condition +
-      ")))\n"
-      "\t\t\t{\n" +
-      blockLines(info.loopBody, "\t\t\t\t", infoWithPragmas, "pd->", context) +
-      "\n";
+  code += "\t\tstaticsched_proceed(staticsched, 1, thread.id);\n\n"
+          "\t\tif (staticsched->loop_condition)\n"
+          "\t\t{\n"
+          "\t\t\tif ((staticsched->loop_condition = (" +
+          condition +
+          ")))\n"
+          "\t\t\t{\n" +
+          printBlockStmts(info.loopBody, "\t\t\t\t", infoWithPragmas, "pd->",
+                          context) +
+          "\n";
 
   code += "\t\t\t\tstaticsched_complete_tasklet(staticsched, thread.id);\n"
           "\t\t\t}\n"
@@ -182,8 +182,7 @@ std::string generateStaticChunkedFunc(const ProteasLoop &info, int loopId,
       "\t\t{\n";
 
   std::string access = "pd[tasklet->c].";
-  std::string condition =
-      rewriteStmt(info.stages[0].stmts[0], info, access, context);
+  std::string condition = stmtText(info.condition, info, access, context);
 
   code += "\t\t\tif ((staticsched->loop_condition = (" + condition +
           ")))\n"
@@ -228,21 +227,11 @@ std::string generateStaticChunkedFunc(const ProteasLoop &info, int loopId,
     next += "chunked_stage_" + s + "_" + id + ":\n;\n";
     infoWithPragmas.pragmaCode.push_back(next);
   }
-  code +=
-      blockLines(info.loopBody, "\t\t\t\t", infoWithPragmas, access, context);
+  code += printBlockStmts(info.loopBody, "\t\t\t\t", infoWithPragmas, access,
+                          context);
 
   SourceManager &sm = context.getSourceManager();
-  bool lastIsBlock = false;
-  if (!info.loopBody->body_empty()) {
-    Stmt *last = info.loopBody->body_back();
-    lastIsBlock = isBlock(last);
-    for (const StagePragma &pragma : info.stagePragmas) {
-      if (sm.isBeforeInTranslationUnit(sm.getExpansionLoc(last->getEndLoc()),
-                                       pragma.loc))
-        lastIsBlock = false;
-    }
-  }
-  if (lastIsBlock)
+  if (bodyEndsWithBlock(info, sm))
     code += "\n";
 
   code += "\t\t\t\ttasklet->next_stage_id[tasklet->c] = ~0;\n\n"
@@ -282,65 +271,15 @@ std::string generateStaticChunkedFunc(const ProteasLoop &info, int loopId,
   return code;
 }
 
-std::string generateStaticSetupDecls(const ProteasLoop &info, int loopId) {
-  std::string prefix = loopName(loopId);
-  std::string code;
-
-  code += "#ifdef PROTEAS_CPU_AFFINITIES\n"
-          "\tcpu_set_t " +
-          prefix +
-          "_cpuset;\n"
-          "\tCPU_ZERO(&" +
-          prefix +
-          "_cpuset);\n"
-          "\tCPU_SET(0, &" +
-          prefix +
-          "_cpuset);\n"
-          "\tsched_setaffinity(0, sizeof(" +
-          prefix + "_cpuset), &" + prefix +
-          "_cpuset);\n"
-          "#endif\n\n"
-          "\tstruct staticsched_transformation_t " +
-          prefix +
-          "_staticsched;\n"
-          "\tstruct " +
-          prefix + "_shared_data_t *" + prefix +
-          "_sd;\n"
-          "\tvoid (*" +
-          prefix +
-          "_executed_func[2]) (void *, struct proteas_thread_data_t) = {" +
-          prefix + "_func, " + prefix + "_chunked_func};\n";
-
-  return code;
+std::string generateStaticSetupDecls(const ProteasLoop & /*info*/, int loopId) {
+  return setupDeclsStart(loopId, "staticsched") + executedFuncCode(loopId);
 }
 
 std::string generateStaticSetupCode(const ProteasLoop &info, int loopId) {
   std::string prefix = loopName(loopId);
-  std::string sharedType = "struct " + prefix + "_shared_data_t";
-  std::string privateType = "struct " + prefix + "_private_data_t";
-  std::string code;
-  code += "#ifdef PROTEAS_CPU_AFFINITIES\n"
-          "\tproteas_rts_initialization(1);\n"
-          "#else\n"
-          "\tproteas_rts_initialization(0);\n"
-          "#endif\n\n"
-          "\tstaticsched_initialize(&" +
-          prefix + "_staticsched, " + info.numThreads + ", " + info.chunkSize +
-          ", " + prefix + "_executed_func, sizeof(" + privateType +
-          "), sizeof(" + sharedType +
-          "));\n\n"
-          "\t" +
-          prefix + "_sd = (" + sharedType + " *) " + prefix +
-          "_staticsched.sd;\n\n";
-
-  for (const std::string &name : info.sharedNames)
-    code += "\t" + prefix + "_sd->" + name + " = &" + name + ";\n";
-
-  code += "\n"
-          "\tproteas_rts_run_threads();\n"
-          "\tproteas_rts_join_threads();\n\n"
-          "\tstaticsched_release_memory(&" +
-          prefix + "_staticsched);\n";
-
-  return code;
+  return setupCodeStart() + "\tstaticsched_initialize(&" + prefix +
+         "_staticsched, " + info.numThreads + ", " + info.chunkSize + ", " +
+         prefix + "_executed_func, sizeof(struct " + prefix +
+         "_private_data_t), sizeof(struct " + prefix + "_shared_data_t));\n\n" +
+         setupCodeEnd(info, loopId, "staticsched");
 }

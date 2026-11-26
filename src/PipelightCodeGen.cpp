@@ -1,14 +1,11 @@
 #include "PipelightCodeGen.h"
 #include "CodeGen.h"
 #include "StageAnalysis.h"
+#include "StmtPrinter.h"
 #include "clang/AST/ASTContext.h"
 #include <string>
 
 using namespace clang;
-
-static bool isParallel(const ProteasLoop &info, size_t i) {
-  return info.stages[i].type == StageType::Parallel;
-}
 
 static std::vector<size_t> groupStarts(const ProteasLoop &info) {
   std::vector<size_t> starts = {0};
@@ -22,24 +19,6 @@ static std::vector<size_t> groupStarts(const ProteasLoop &info) {
 static size_t groupEnd(const ProteasLoop &info, size_t group) {
   std::vector<size_t> starts = groupStarts(info);
   return group + 1 < starts.size() ? starts[group + 1] : info.stages.size();
-}
-
-static int ticketNum(const ProteasLoop &info, size_t stage) {
-  int count = 0;
-  for (size_t i = 0; i < stage; i++) {
-    if (!isParallel(info, i))
-      count++;
-  }
-  return count;
-}
-
-static std::string threadsText(const ProteasLoop &info) {
-  std::string numThreads = info.numThreads;
-  if (numThreads.find_first_not_of("abcdefghijklmnopqrstuvwxyz"
-                                   "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
-                                   "0123456789_") != std::string::npos)
-    numThreads = "(" + numThreads + ")";
-  return numThreads;
 }
 
 static std::string groupThreads(const ProteasLoop &info, size_t first,
@@ -61,7 +40,7 @@ static std::string stagesCode(const ProteasLoop &info, size_t first, size_t end,
   for (size_t i = first; i < end; i++) {
     const Stage &stage = info.stages[i];
     bool sync = tickets && !isParallel(info, i);
-    std::string t = std::to_string(ticketNum(info, i));
+    std::string t = std::to_string(countSequentialStages(info, i));
 
     if (i > first) {
       bool beforeSync = tickets && !isParallel(info, i - 1);
@@ -81,10 +60,10 @@ static std::string stagesCode(const ProteasLoop &info, size_t first, size_t end,
     if (chunked)
       code += indent + "for (c = 0; c < task->chunk_size; c++)\n" + indent +
               "{\n" +
-              stmtLines(stage.stmts, 0, indent + "\t", info, access, context) +
+              printStmts(stage.stmts, indent + "\t", info, access, context) +
               indent + "}\n";
     else
-      code += stmtLines(stage.stmts, 0, indent, info, access, context);
+      code += printStmts(stage.stmts, indent, info, access, context);
 
     if (sync) {
       if (chunked || isBlock(stage.stmts.back()))
@@ -148,8 +127,7 @@ static std::string generatePipelightFunc(const ProteasLoop &info, int loopId,
   code += "\n";
 
   if (group == 0) {
-    std::string condition =
-        rewriteStmt(info.stages[0].stmts[0], info, access, context);
+    std::string condition = stmtText(info.condition, info, access, context);
     const std::vector<Stmt *> &stage0 = info.stages[0].stmts;
     code += "\twhile (pipelight->loop_condition)\n"
             "\t{\n"
@@ -179,8 +157,8 @@ static std::string generatePipelightFunc(const ProteasLoop &info, int loopId,
               ");\n\n"
               "\t\t\t\tif (pipelight->loop_condition)\n"
               "\t\t\t\t{\n" +
-              stmtLines(stage0, 1, "\t\t\t\t\t", info, access, context);
-      if (stage0.size() > 1 && isBlock(stage0.back()))
+              printStmts(stage0, "\t\t\t\t\t", info, access, context);
+      if (!stage0.empty() && isBlock(stage0.back()))
         code += "\n";
       code += "\t\t\t\t\tc++;\n"
               "\t\t\t\t}\n"
@@ -203,9 +181,9 @@ static std::string generatePipelightFunc(const ProteasLoop &info, int loopId,
               "\t\t\tif (pipelight->loop_condition)\n"
               "\t\t\t{\n"
               "\t\t\t\tloop_condition = 1;\n";
-      if (stage0.size() > 1 && isBlock(stage0[1]))
+      if (!stage0.empty() && isBlock(stage0.front()))
         code += "\n";
-      code += stmtLines(stage0, 1, "\t\t\t\t", info, access, context) +
+      code += printStmts(stage0, "\t\t\t\t", info, access, context) +
               "\t\t\t}\n"
               "\t\t}\n\n"
               "\t\tpipelight_ticket_synchronization_release(&pipelight->ts, "
@@ -240,91 +218,30 @@ static std::string generatePipelightFunc(const ProteasLoop &info, int loopId,
 
 std::string generatePipelightSetupDecls(const ProteasLoop &info, int loopId) {
   std::string prefix = loopName(loopId);
-  std::string code;
-
-  code += "#ifdef PROTEAS_CPU_AFFINITIES\n"
-          "\tcpu_set_t " +
-          prefix +
-          "_cpuset;\n"
-          "\tCPU_ZERO(&" +
-          prefix +
-          "_cpuset);\n"
-          "\tCPU_SET(0, &" +
-          prefix +
-          "_cpuset);\n"
-          "\tsched_setaffinity(0, sizeof(" +
-          prefix + "_cpuset), &" + prefix +
-          "_cpuset);\n"
-          "#endif\n\n"
-          "\tstruct pipelight_transformation_t " +
-          prefix +
-          "_pipelight;\n"
-          "\tstruct " +
-          prefix + "_shared_data_t *" + prefix + "_sd;\n\n";
-
   std::vector<size_t> starts = groupStarts(info);
-  size_t count = starts.size();
-  std::string localThreadsCode;
-  std::string funcsCode;
-  for (size_t i = 0; i < count; i++) {
-    if (i == 0) {
-      localThreadsCode = "\tunsigned int " + prefix +
-                         "_decoupled_local_threads[" + std::to_string(count) +
-                         "] = {";
-      funcsCode = "\tvoid (*" + prefix + "_executed_func[" +
-                  std::to_string(count) +
-                  "][2]) (void *, struct proteas_thread_data_t) = {";
-    } else {
-      localThreadsCode += ", ";
-      funcsCode += ", ";
-    }
+  std::vector<std::string> localThreads;
+  for (size_t i = 0; i < starts.size(); i++)
+    localThreads.push_back(groupThreads(info, starts[i], groupEnd(info, i)));
 
-    localThreadsCode += groupThreads(info, starts[i], groupEnd(info, i));
-    funcsCode += "{" + prefix + "_func" + std::to_string(i) + ", " + prefix +
-                 "_chunked_func" + std::to_string(i) + "}";
-
-    if (i == count - 1) {
-      localThreadsCode += "};\n";
-      funcsCode += "};\n";
-    }
-  }
-  code += localThreadsCode + funcsCode;
-  return code;
+  return setupDeclsStart(loopId, "pipelight") + "\n" +
+         arrayCode("unsigned int " + prefix + "_decoupled_local_threads[" +
+                       std::to_string(starts.size()) + "]",
+                   localThreads) +
+         executedFuncArrayCode(loopId, starts.size());
 }
 
 std::string generatePipelightSetupCode(const ProteasLoop &info, int loopId) {
   std::string prefix = loopName(loopId);
-  std::string sharedType = "struct " + prefix + "_shared_data_t";
   std::string total = groupThreads(info, 0, info.stages.size());
-  int sequential = ticketNum(info, info.stages.size());
+  int sequential = countSequentialStages(info, info.stages.size());
   size_t groups = groupStarts(info).size();
 
-  std::string code;
-  code += "#ifdef PROTEAS_CPU_AFFINITIES\n"
-          "\tproteas_rts_initialization(1);\n"
-          "#else\n"
-          "\tproteas_rts_initialization(0);\n"
-          "#endif\n\n"
-          "\tpipelight_initialize(&" +
-          prefix + "_pipelight, " + total + ", " + info.chunkSize + ", " +
-          std::to_string(sequential) + ", " + std::to_string(groups) + ", " +
-          prefix + "_decoupled_local_threads, " + prefix +
-          "_executed_func, sizeof(" + sharedType +
-          "));\n\n"
-          "\t" +
-          prefix + "_sd = (" + sharedType + " *) " + prefix +
-          "_pipelight.sd;\n\n";
-
-  for (const std::string &name : info.sharedNames)
-    code += "\t" + prefix + "_sd->" + name + " = &" + name + ";\n";
-
-  code += "\n"
-          "\tproteas_rts_run_threads();\n"
-          "\tproteas_rts_join_threads();\n\n"
-          "\tpipelight_release_memory(&" +
-          prefix + "_pipelight);\n";
-
-  return code;
+  return setupCodeStart() + "\tpipelight_initialize(&" + prefix +
+         "_pipelight, " + total + ", " + info.chunkSize + ", " +
+         std::to_string(sequential) + ", " + std::to_string(groups) + ", " +
+         prefix + "_decoupled_local_threads, " + prefix +
+         "_executed_func, sizeof(struct " + prefix + "_shared_data_t));\n\n" +
+         setupCodeEnd(info, loopId, "pipelight");
 }
 
 std::string generatePipelightFuncs(const ProteasLoop &info, int loopId,

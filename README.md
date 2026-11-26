@@ -1,148 +1,176 @@
 # proteas_stc
 
-- `num_threads(...)`: how many threads run the loop
-- `chunk_size(...)`: how many iterations a thread takes at a time
-- `shared(...)`: variables that all threads use together
-- `private(...)`: variables of which every thread needs its own copy
+A source-to-source compiler for C that turns sequential `while` loops
+into parallel pipelines for the Proteas runtime system. It is written
+in C++ with Clang LibTooling (Clang 17).
 
-## Assumptions about the pragmas
+The programmer marks a loop with `#pragma proteas` lines: the technique, the
+number of threads, the shared and private variables, and the stages of the
+loop body. The tool generates the code that the threads run, replaces the
+loop with the code that starts them, and prints the whole file again.
 
-- Every pragma has the form `#pragma proteas <technique> <clause> <clause> ...`.
-- The loop is a `while` loop. For any other loop with proteas pragmas it prints
-  a warning that no while loop was found, and the loop is left unchanged.
-- The loop pragmas (`num_threads`, `chunk_size`, `shared`, `private`) are on the
-  lines directly above the `while`, in the same file. They can be on one line or
-  on several lines.
-- - there can't be a blank line or a comment between them and the loop, otherwise
-    it prints the same warning and the loop is treated as an ordinary loop.
-- The technique is taken from the first pragma above the loop.
-- The loop body is a `{ }` block.
-- The statements before the first stage pragma belong to stage 0 together with
-  the loop condition. Stage 0 is always sequential/dependent.
-- `num_threads(...)` and `chunk_size(...)` are copied into the generated code as
-  they are written, so they can be numbers, variables, macros or expressions,
-  also with parentheses and commas like `MIN(a, b)`.
-- - they are copied into the `..._initialize` call of the technique, which
-    goes where the loop was, so every variable that can be used at the loop can
-    be used in them
-- - except for `psdswp` and `urts`: there `num_threads(...)` is also copied
-    into `local_threads`, so it can't use a local variable of the function.
-    Otherwise it prints an error.
-- - they are evaluated once, before the loop starts
-- `shared(...)` and `private(...)` contain only variable names. A variable can't
-  be in both.
-- Every local variable or parameter of the function that the loop uses is
-  listed in `shared` or `private`. Global variables and macros don't need to be
-  listed.
-- Unknown clause names print a warning and are ignored. This also means that a
-  misspelled stage keyword doesn't start a new stage.
-- Proteas loops are not nested inside each other, and a proteas loop is directly
-  in the function body, not inside another statement such as an `if`.
-- The stage pragmas are directly in the loop body. For `static` and `pipelite`
-  they can be anywhere in the loop body.
-- - for `static` and `pipelite` a stage pragma can have an argument, a private
-    variable with the number of the stage.
-- The loop body doesn't leave the loop with `break`, `continue`, `return` or
-  `goto`. A `break` or `continue` inside a loop or `switch` of the body, and a
-  `goto` to a label inside the loop body, are fine.
-- - the original compiler copies this `break`, but then the generated code
-    hangs or gives a wrong result.
-- A variable that is used in more than one stage is declared before the loop
-  and listed in `private(...)`.
-- `#define` lines are outside functions.
-- The loops are numbered (`loop_N_...`) in the order the original compiler
-  applies the transformations: pipelite, static, pipelight, lbpp, psdswp, urts.
-- - the loops of one technique are numbered in file order
-- - every loop of a known technique takes a number, even if it is not
-    transformed
+## Example
 
-## Checks
+```c
+int main(void)
+{
+    int item, size, total = 0;
 
-For every `#pragma proteas` line, the tool checks:
+#pragma proteas lbpp num_threads(4) chunk_size(8)
+#pragma proteas lbpp shared(total) private(item, size)
+    while ((item = read_item()) >= 0)
+    {
+#pragma proteas lbpp parallel
+        size = compress(item);
+#pragma proteas lbpp sequential
+        total += size;
+    }
 
-1. Every clause name of a technique is known. Otherwise it prints a warning
-  and ignores the clause.
-2. The pragma is directly above a `while` loop or inside one. Otherwise it
-  prints a warning that no while loop was found and ignores the pragma.
+    printf("%d\n", total);
+    return 0;
+}
+```
 
-For every `while` loop with proteas pragmas directly above it, the tool checks:
+The loop has three stages: the condition, `compress` (parallel, any thread can
+run it at any time) and the sum (sequential, it runs in the order of the
+iterations). In the output the loop is replaced by:
 
-1. The technique is one of the six Proteas techniques. Otherwise it prints a
-  warning that the technique is unknown and leaves the loop unchanged.
-2. The loop is directly in the function body. Otherwise it prints an error.
-3. The technique is `lbpp`, `static`, `psdswp`, `urts`, `pipelight` or
-  `pipelite`. Otherwise it prints a warning that it is not supported and
-  leaves the loop unchanged.
-4. Every name in `shared(...)` and `private(...)` is a variable that the loop
-  uses. Otherwise it prints an error.
-5. No variable is in both `shared(...)` and `private(...)`. Otherwise it prints
-  an error.
-6. `num_threads(...)` is given. Otherwise it prints an error.
-7. `chunk_size(...)` is given. Otherwise it prints an error.
-8. The loop body is a `{ }` block. Otherwise it prints an error.
-9. There is no stage pragma inside an `if` or a loop of the body (not for
-  `static` and `pipelite`). Otherwise it prints an error.
-10. There is no `break`, `continue`, `return` or `goto` that leaves the loop.
-  Otherwise it prints an error.
-11. No variable declared in one stage is used in another stage. Otherwise it
-  prints an error.
-12. `queue_size(...)` is given (only `psdswp`). Otherwise it prints an error.
-13. `buffer_size(...)` is given (only `urts`). Otherwise it prints an error.
-14. The loop has at least one stage pragma (only `psdswp`). Otherwise it prints
-  an error.
-15. `num_threads(...)` doesn't use a local variable of the function (only
-  `psdswp` and `urts`). Otherwise it prints an error.
-16. `throttling(...)` is given (only `pipelite`). Otherwise it prints an error.
+```c
+    lbpp_initialize(&loop_0_lbpp, 4, 8, 2, loop_0_executed_func, sizeof(struct loop_0_shared_data_t));
 
-If 2 or any of 4-16 fails, no code is generated for that loop and it is left
-unchanged. The other loops of the file are still transformed. The messages look
-like `input.c:11: error: ...` and `input.c:24: warning: ...`.
+    loop_0_sd = (struct loop_0_shared_data_t *) loop_0_lbpp.sd;
 
-For the preprocessor lines of the file, the tool checks:
+    loop_0_sd->total = &total;
 
-1. There is no `#if`, `#ifdef` or `#ifndef`. Otherwise it prints a warning that
-  they are not copied to the output.
+    proteas_rts_run_threads();
+    proteas_rts_join_threads();
 
-## Output
+    lbpp_release_memory(&loop_0_lbpp);
+```
 
-The output is the whole input file printed again in the style of the original
-compiler, so that `diff` with the expected output prints nothing:
+Above `main` it writes the two structs of the loop (the shared and the private
+data) and the two functions that the threads run, `loop_0_func` for one
+iteration at a time and `loop_0_chunked_func` for a chunk of iterations.
 
-- at the top: the CPU affinity block and the headers that the generated code
-  needs (`proteas_rts.h`, the technique header, ...) if the file doesn't
-  include them already, then the file's own `#include` lines
-- then every `#define`, declaration and function of the file, in file order.
-  `#define` lines and declarations are copied as they are written, functions
-  are printed again.
-- the generated structs and functions of a loop go above its function
-- the statements of the user are printed in the style of the original
-  compiler: every `if`, `else`, `switch`, `case`, `while`, `for` and `do` gets
-  a `{ }` block, and expressions get the same spaces as in the original.
-  Macros such as `assert(...)` stay as written.
-- - the example files have no `do ... while` in the user's code, so it is
-    printed like the ones the original compiler generates (`do`, the block,
-    `while (...);`)
-- comments, `#if`, `#ifdef` and `#ifndef` are not copied.
+## Pragmas
 
-Known differences from the expected output:
+The loop pragmas are on the lines directly above the `while`:
 
-- after the local declarations at the start of a function, the expected
-  output sometimes has a line with only a tab where the tool prints an empty
-  line or nothing. Only `diff` shows it.
-- pbzip2 leaves the loop with `break` in stage 0. The tool prints an error
-  and leaves these loops unchanged. The original compiler transforms them.
+| Clause | Meaning |
+| --- | --- |
+| `num_threads(...)` | how many threads run the loop (default: system cores) |
+| `chunk_size(...)` | how many iterations a thread takes at a time (default 1) |
+| `shared(...)` | variables that all threads use together |
+| `private(...)` | variables that every iteration gets its own copy of |
+| `queue_size(...)` | the size of the queues between stages (only `psdswp`) |
+| `buffer_size(...)` | the number of slots in the buffer (only `urts`) |
+| `throttling(...)` | the throttling limit of the runtime (only `pipelite`) |
+
+`num_threads` and `chunk_size` can be numbers, variables, macros or
+expressions.
+
+The stage pragmas are inside the loop body. Each one starts a new stage:
+
+- **`sequential` / `parallel`** (`lbpp`, `psdswp`, `urts`, `pipelight`): a
+  sequential stage runs one iteration at a time, in order, a parallel stage
+  runs many at once. They are directly in the loop body.
+- **`dependent` / `independent`** (`static`, `pipelite`): the same idea, but a
+  stage pragma can be anywhere in the loop body, also inside an `if` or a loop,
+  so the stages can be decided while the loop runs. A stage pragma can have an
+  argument, a private variable with the number of the stage:
+  `dependent(stage)`.
+
+The condition of the loop and the statements before the first stage pragma
+are stage 0, which is always sequential.
 
 ## Techniques
 
-| Technique | Status | Details |
-| --- | --- | --- |
-| LBPP | done | [docs/lbpp.md](docs/lbpp.md) |
-| Static | done | [docs/static.md](docs/static.md) |
-| PSDSWP | done | [docs/psdswp.md](docs/psdswp.md) |
-| URTS | done | [docs/urts.md](docs/urts.md) |
-| Pipelight | done | [docs/pipelight.md](docs/pipelight.md) |
-| Pipelite | done | [docs/pipelite.md](docs/pipelite.md) |
+- **`lbpp`**: Load Balanced Pipeline Parallelism. Every thread runs whole
+  iterations; a sequential stage passes a token from thread to thread.
+- **`static`**: Like LBPP, with a round-robin scheduler for dynamic pipelines. A
+  dependent stage waits for the previous iteration.
+- **`psdswp`**: Parallel-Stage Decoupled Software Pipelining. Every stage has
+  its own threads, and the iterations move between them through queues.
+- **`urts`**: Like PSDSWP, but through one shared buffer instead of queues.
+- **`pipelight`**: The stages are split into groups, and every group has its own
+  threads (a hybrid of LBPP and PSDSWP).
+- **`pipelite`**: Like Static, but a dependent stage that can't run yet suspends
+  the iteration and the thread takes another one.
 
-## Source files
+How each technique runs a loop and what is generated for it:
+[docs/techniques.md](docs/techniques.md)
+
+## Requirements
+
+- LLVM and Clang 17, with their headers and libraries
+- a C++17 compiler
+- the Proteas runtime system (`proteas_rts`), to compile and run the generated
+  code
+
+## Build
+
+```bash
+make
+```
+
+- `make` builds `build/proteas_stc`. It uses the `llvm-config` in the PATH.
+  For another LLVM 17 installation: `make LLVM_CONFIG=/path/to/llvm/bin/llvm-config`.
+- Local settings, such as `CXXFLAGS`, can go in a `config.mk` next to the
+  `Makefile`.
+
+## Usage
+
+```bash
+./build/proteas_stc input.c -- -I <proteas_rts>/include > output.c
+gcc -O2 output.c -I <proteas_rts>/include -L <proteas_rts> \
+    -lproteas_rts -lpthread -o program
+```
+
+- Everything before `--` are the files to transform, everything after it are
+  the Clang flags for them, such as the include paths of the program.
+- If Clang can't find its own headers (`stddef.h`), add
+  `-resource-dir=<llvm>/lib/clang/17`.
+- The output is printed to stdout. Errors and warnings go to stderr, like
+  `input.c:11: error: ...`. A loop with an error is left unchanged, and the
+  other loops of the file are still transformed.
+
+## How It Works
+
+1. **Reading the pragmas:** while Clang reads the file, a pragma handler saves
+  every `#pragma proteas` line. Unknown clauses get a warning.
+2. **Finding the loops:** a visitor walks the parsed code and finds every
+  `while` loop with proteas pragmas directly above it.
+3. **Analysis:** for every loop it reads the clauses, finds the shared and
+  private variables and splits the body into stages.
+4. **Checks:** a loop with a problem (a missing clause, a variable that is not
+  listed, a jump out of the loop, ...) gets an error and is left unchanged.
+  All the rules and checks are in [docs/rules.md](docs/rules.md).
+5. **Code generation:** the generator of the technique writes the structs, the
+  functions of the threads and the setup code.
+6. **Printing:** the whole file is printed again: the generated code, and the
+  user's statements in one fixed style.
+
+## Source Files
+
+| File | Role |
+| --- | --- |
+| `main.cpp` | Entry point: runs Clang on the input files |
+| `PragmaProteas.cpp` | Reads the `#pragma proteas` lines |
+| `Techniques.cpp` | What differs between the six techniques |
+| `ASTVisitor.cpp` | Finds the loops, transforms them and prints the file |
+| `StageAnalysis.cpp` | Analyzes a loop: clauses, variables, stages |
+| `Checks.cpp` | The checks before a loop is transformed |
+| `StmtPrinter.cpp` | Prints the user's statements |
+| `CodeGen.cpp` | Code that the generators share |
+| `LBPPCodeGen.cpp`, `StaticCodeGen.cpp`, ... | One generator per technique |
+| `Messages.cpp` | Prints errors and warnings |
 
 How the code works, file by file: [docs/code.md](docs/code.md)
+
+## Limitations
+
+- Only `while` loops are transformed, and a proteas loop is directly in the
+  body of its function, not inside an `if` or another loop.
+- The loop body can't leave the loop with `break`, `continue`, `return` or a
+  `goto`. Inside a loop or `switch` of the body they are fine.
+- Comments, `#if`, `#ifdef` and `#ifndef` are not copied to the output.

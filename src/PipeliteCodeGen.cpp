@@ -1,9 +1,18 @@
 #include "PipeliteCodeGen.h"
 #include "CodeGen.h"
 #include "StageAnalysis.h"
+#include "StmtPrinter.h"
 #include <string>
 
 using namespace clang;
+
+static std::string proceedOrSuspend(const std::string &stage,
+                                    const std::string &suspendLabel,
+                                    const std::string &indent) {
+  return indent + "if (pipelite_proceed(pipelite, " + stage +
+         ", tasklet->pos) != 0)\n" + indent + "{\n" + indent + "\tgoto " +
+         suspendLabel + ";\n" + indent + "}\n";
+}
 
 static std::string resumeSwitch(const ProteasLoop &info, int loopId,
                                 const std::string &label,
@@ -57,8 +66,7 @@ std::string generatePipeliteFunc(const ProteasLoop &info, int loopId,
   std::string privateType = "struct " + prefix + "_private_data_t";
   std::string sharedType = "struct " + prefix + "_shared_data_t";
   std::string id = std::to_string(loopId);
-  std::string condition =
-      rewriteStmt(info.stages[0].stmts[0], info, "pd->", context);
+  std::string condition = stmtText(info.condition, info, "pd->", context);
   ProteasLoop infoWithPragmas = info;
 
   for (size_t i = 0; i < info.stagePragmas.size(); i++) {
@@ -80,15 +88,9 @@ std::string generatePipeliteFunc(const ProteasLoop &info, int loopId,
     if (dependent)
       next += "\n"
               "proceed_stage_" +
-              s + "_" + id +
-              ":\n\n"
-              "if (pipelite_proceed(pipelite, tasklet->next_stage_id[0], "
-              "tasklet->pos) != 0)\n"
-              "{\n"
-              "\tgoto suspend_tasklet_" +
-              id +
-              ";\n"
-              "}\n";
+              s + "_" + id + ":\n\n" +
+              proceedOrSuspend("tasklet->next_stage_id[0]",
+                               "suspend_tasklet_" + id, "");
     infoWithPragmas.pragmaCode.push_back(next);
   }
 
@@ -113,21 +115,16 @@ std::string generatePipeliteFunc(const ProteasLoop &info, int loopId,
       resumeSwitch(info, loopId, "proceed_stage_", "\t\t") +
       "\n"
       "\t\tproceed_stage_1_" +
-      id +
-      ":\n\n"
-      "\t\tif (pipelite_proceed(pipelite, 1, tasklet->pos) != 0)\n"
-      "\t\t{\n"
-      "\t\t\tgoto suspend_tasklet_" +
-      id +
-      ";\n"
-      "\t\t}\n\n"
+      id + ":\n\n" + proceedOrSuspend("1", "suspend_tasklet_" + id, "\t\t") +
+      "\n"
       "\t\tif (pipelite->loop_condition)\n"
       "\t\t{\n"
       "\t\t\tif ((pipelite->loop_condition = (" +
       condition +
       ")))\n"
       "\t\t\t{\n" +
-      blockLines(info.loopBody, "\t\t\t\t", infoWithPragmas, "pd->", context) +
+      printBlockStmts(info.loopBody, "\t\t\t\t", infoWithPragmas, "pd->",
+                      context) +
       "\n" + suspendBlock(info, loopId, "") +
       "\t\t\t}\n"
       "\t\t\telse\n"
@@ -238,22 +235,16 @@ std::string generatePipeliteChunkedFunc(const ProteasLoop &info, int loopId,
       id +
       ";\n\n"
       "\t\tchunked_proceed_stage_1_" +
-      id +
-      ":\n\n"
-      "\t\tif (pipelite_proceed(pipelite, 1, tasklet->pos) != 0)\n"
-      "\t\t{\n"
-      "\t\t\tgoto chunked_suspend_tasklet_" +
-      id +
-      ";\n"
-      "\t\t}\n\n"
+      id + ":\n\n" +
+      proceedOrSuspend("1", "chunked_suspend_tasklet_" + id, "\t\t") +
+      "\n"
       "\t\tchunked_stage_1_" +
       id +
       ":\n\n"
       "\t\tif (pipelite->loop_condition)\n"
       "\t\t{\n";
 
-  std::string condition =
-      rewriteStmt(info.stages[0].stmts[0], info, access, context);
+  std::string condition = stmtText(info.condition, info, access, context);
 
   code += "\t\t\tif ((pipelite->loop_condition = (" + condition +
           ")))\n"
@@ -291,33 +282,18 @@ std::string generatePipeliteChunkedFunc(const ProteasLoop &info, int loopId,
             "goto chunked_update_stage_id_handler_" +
             id + ";\n\n";
     if (pragma.type == StageType::Sequential)
-      next += "chunked_proceed_stage_" + s + "_" + id +
-              ":\n\n"
-              "if (pipelite_proceed(pipelite, "
-              "tasklet->next_stage_id[tasklet->c], tasklet->pos) != 0)\n"
-              "{\n"
-              "\tgoto chunked_suspend_tasklet_" +
-              id +
-              ";\n"
-              "}\n\n";
+      next += "chunked_proceed_stage_" + s + "_" + id + ":\n\n" +
+              proceedOrSuspend("tasklet->next_stage_id[tasklet->c]",
+                               "chunked_suspend_tasklet_" + id, "") +
+              "\n";
     next += "chunked_stage_" + s + "_" + id + ":\n;\n";
     infoWithPragmas.pragmaCode.push_back(next);
   }
-  code +=
-      blockLines(info.loopBody, "\t\t\t\t", infoWithPragmas, access, context);
+  code += printBlockStmts(info.loopBody, "\t\t\t\t", infoWithPragmas, access,
+                          context);
 
   SourceManager &sm = context.getSourceManager();
-  bool lastIsBlock = false;
-  if (!info.loopBody->body_empty()) {
-    Stmt *last = info.loopBody->body_back();
-    lastIsBlock = isBlock(last);
-    for (const StagePragma &pragma : info.stagePragmas) {
-      if (sm.isBeforeInTranslationUnit(sm.getExpansionLoc(last->getEndLoc()),
-                                       pragma.loc))
-        lastIsBlock = false;
-    }
-  }
-  if (lastIsBlock)
+  if (bodyEndsWithBlock(info, sm))
     code += "\n";
 
   code += "\t\t\t\ttasklet->next_stage_id[tasklet->c] = ~0;\n\n"
@@ -357,65 +333,16 @@ std::string generatePipeliteChunkedFunc(const ProteasLoop &info, int loopId,
   return code;
 }
 
-std::string generatePipeliteSetupDecls(const ProteasLoop &info, int loopId) {
-  std::string prefix = loopName(loopId);
-  std::string code;
-
-  code += "#ifdef PROTEAS_CPU_AFFINITIES\n"
-          "\tcpu_set_t " +
-          prefix +
-          "_cpuset;\n"
-          "\tCPU_ZERO(&" +
-          prefix +
-          "_cpuset);\n"
-          "\tCPU_SET(0, &" +
-          prefix +
-          "_cpuset);\n"
-          "\tsched_setaffinity(0, sizeof(" +
-          prefix + "_cpuset), &" + prefix +
-          "_cpuset);\n"
-          "#endif\n\n"
-          "\tstruct pipelite_transformation_t " +
-          prefix +
-          "_pipelite;\n"
-          "\tstruct " +
-          prefix + "_shared_data_t *" + prefix +
-          "_sd;\n"
-          "\tvoid (*" +
-          prefix +
-          "_executed_func[2]) (void *, struct proteas_thread_data_t) = {" +
-          prefix + "_func, " + prefix + "_chunked_func};\n";
-
-  return code;
+std::string generatePipeliteSetupDecls(const ProteasLoop & /*info*/,
+                                       int loopId) {
+  return setupDeclsStart(loopId, "pipelite") + executedFuncCode(loopId);
 }
 
 std::string generatePipeliteSetupCode(const ProteasLoop &info, int loopId) {
   std::string prefix = loopName(loopId);
-  std::string sharedType = "struct " + prefix + "_shared_data_t";
-  std::string privateType = "struct " + prefix + "_private_data_t";
-  std::string code;
-  code += "#ifdef PROTEAS_CPU_AFFINITIES\n"
-          "\tproteas_rts_initialization(1);\n"
-          "#else\n"
-          "\tproteas_rts_initialization(0);\n"
-          "#endif\n\n"
-          "\tpipelite_initialize(&" +
-          prefix + "_pipelite, " + info.numThreads + ", " + info.chunkSize +
-          ", " + info.throttling + ", " + prefix + "_executed_func, sizeof(" +
-          privateType + "), sizeof(" + sharedType +
-          "));\n\n"
-          "\t" +
-          prefix + "_sd = (" + sharedType + " *) " + prefix +
-          "_pipelite.sd;\n\n";
-
-  for (const std::string &name : info.sharedNames)
-    code += "\t" + prefix + "_sd->" + name + " = &" + name + ";\n";
-
-  code += "\n"
-          "\tproteas_rts_run_threads();\n"
-          "\tproteas_rts_join_threads();\n\n"
-          "\tpipelite_release_memory(&" +
-          prefix + "_pipelite);\n";
-
-  return code;
+  return setupCodeStart() + "\tpipelite_initialize(&" + prefix + "_pipelite, " +
+         info.numThreads + ", " + info.chunkSize + ", " + info.throttling +
+         ", " + prefix + "_executed_func, sizeof(struct " + prefix +
+         "_private_data_t), sizeof(struct " + prefix + "_shared_data_t));\n\n" +
+         setupCodeEnd(info, loopId, "pipelite");
 }

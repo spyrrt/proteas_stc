@@ -8,28 +8,31 @@
 
 #include <string>
 
-std::string generateDataStructs(const ProteasLoop &info, int loopId,
-                                clang::ASTContext &context);
+bool isParallel(const ProteasLoop &info, size_t i);
 
-std::string stmtLines(const std::vector<clang::Stmt *> &stmts, size_t first,
-                      const std::string &indent, const ProteasLoop &info,
-                      const std::string &privateAccess,
-                      clang::ASTContext &context);
+int countSequentialStages(const ProteasLoop &info, size_t end);
 
-std::string blockLines(clang::CompoundStmt *block, const std::string &indent,
-                       const ProteasLoop &info,
-                       const std::string &privateAccess,
-                       clang::ASTContext &context);
-
-std::string renameNames(const ProteasLoop &info, const std::string &text,
-                        const std::string &privateAccess);
+bool bodyEndsWithBlock(const ProteasLoop &info, clang::SourceManager &sm);
 
 std::string loopName(int loopId);
 
-bool isBlock(clang::Stmt *stmt);
+std::string threadsText(const ProteasLoop &info);
 
-std::string rewriteStmt(clang::Stmt *stmt, const ProteasLoop &info,
-                        const std::string &privateAccess,
-                        clang::ASTContext &context);
+std::string generateDataStructs(const ProteasLoop &info, int loopId,
+                                clang::ASTContext &context);
+
+std::string setupDeclsStart(int loopId, const std::string &runtime);
+
+std::string arrayCode(const std::string &declaration,
+                      const std::vector<std::string> &values);
+
+std::string executedFuncCode(int loopId);
+
+std::string executedFuncArrayCode(int loopId, size_t count);
+
+std::string setupCodeStart();
+
+std::string setupCodeEnd(const ProteasLoop &info, int loopId,
+                         const std::string &runtime);
 
 #endif

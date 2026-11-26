@@ -30,6 +30,4 @@ private:
   std::vector<ProteasPragma> &pragmas;
 };
 
-bool isStageClause(const std::string &technique, const std::string &name);
-
 #endif

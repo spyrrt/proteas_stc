@@ -1,31 +1,16 @@
 #include "PragmaProteas.h"
+#include "Messages.h"
+#include "Techniques.h"
 
 #include "clang/Basic/SourceLocation.h"
-#include "clang/Basic/SourceManager.h"
 #include "clang/Basic/TokenKinds.h"
 #include "clang/Lex/Preprocessor.h"
-#include "llvm/Support/raw_ostream.h"
 
 using namespace clang;
 
-static bool knownClause(const std::string &technique, const std::string &name) {
-  if (technique != "lbpp" && technique != "static" && technique != "psdswp" &&
-      technique != "urts" && technique != "pipelight" &&
-      technique != "pipelite")
-    return true;
-  if (technique == "psdswp" && name == "queue_size")
-    return true;
-  if (technique == "urts" && name == "buffer_size")
-    return true;
-  if (technique == "pipelite" && name == "throttling")
-    return true;
-  return name == "num_threads" || name == "chunk_size" || name == "shared" ||
-         name == "private" || isStageClause(technique, name);
-}
-
 void ProteasPragmaHandler::HandlePragma(Preprocessor &pp,
                                         PragmaIntroducer introducer,
-                                        Token &firstToken) {
+                                        Token & /*firstToken*/) {
   ProteasPragma pragma;
   pragma.loc = introducer.Loc;
 
@@ -41,12 +26,8 @@ void ProteasPragmaHandler::HandlePragma(Preprocessor &pp,
     ProteasClause clause;
     clause.name = pp.getSpelling(token);
     if (!knownClause(pragma.technique, clause.name)) {
-      SourceManager &sm = pp.getSourceManager();
-      SourceLocation loc = token.getLocation();
-      llvm::errs() << sm.getFilename(loc) << ":"
-                   << sm.getSpellingLineNumber(loc)
-                   << ": warning: unknown clause '" << clause.name
-                   << "', ignored\n";
+      printWarning(pp.getSourceManager(), token.getLocation(),
+                   "unknown clause '" + clause.name + "', ignored");
     }
     pp.LexUnexpandedToken(token);
 
@@ -75,14 +56,11 @@ void ProteasPragmaHandler::HandlePragma(Preprocessor &pp,
         clause.args.push_back(arg);
       if (token.is(tok::r_paren))
         pp.LexUnexpandedToken(token);
+      else
+        printWarning(pp.getSourceManager(), pragma.loc,
+                     "missing ')' in clause '" + clause.name + "'");
     }
     pragma.clauses.push_back(clause);
   }
   pragmas.push_back(pragma);
-}
-
-bool isStageClause(const std::string &technique, const std::string &name) {
-  if (technique == "static" || technique == "pipelite")
-    return name == "dependent" || name == "independent";
-  return name == "sequential" || name == "parallel";
 }

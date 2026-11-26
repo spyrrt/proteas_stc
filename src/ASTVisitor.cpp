@@ -1,97 +1,59 @@
 #include "ASTVisitor.h"
+
+#include "Checks.h"
 #include "CodeGen.h"
 #include "LBPPCodeGen.h"
+#include "Messages.h"
 #include "PSDSWPCodeGen.h"
 #include "PipelightCodeGen.h"
 #include "PipeliteCodeGen.h"
 #include "StageAnalysis.h"
 #include "StaticCodeGen.h"
+#include "StmtPrinter.h"
+#include "Techniques.h"
 #include "URTSCodeGen.h"
-
 #include "clang/AST/ASTContext.h"
 #include "clang/AST/Decl.h"
 #include "clang/AST/Stmt.h"
 #include "clang/Basic/SourceLocation.h"
 #include "clang/Basic/SourceManager.h"
 #include "clang/Lex/Lexer.h"
-#include "llvm/Support/raw_ostream.h"
 
-#include <algorithm>
 #include <string>
 
 using namespace clang;
 
-static bool clauseGiven(const std::string &value, const std::string &name,
-                        const std::string &where) {
-  if (!value.empty())
-    return true;
-  llvm::errs() << where << ": error: missing " << name << "(...) clause\n";
-  return false;
-}
+namespace {
+struct Generators {
+  std::string name;
+  std::string (*funcs)(const ProteasLoop &, int, ASTContext &);
+  std::string (*chunkedFuncs)(const ProteasLoop &, int, ASTContext &);
+  std::string (*setupDecls)(const ProteasLoop &, int);
+  std::string (*setupCode)(const ProteasLoop &, int);
+};
 
-static bool bodyChecked(const ProteasLoop &info, SourceManager &sm) {
-  for (SourceLocation loc : info.nestedStagePragmas)
-    llvm::errs() << sm.getFilename(loc) << ":" << sm.getSpellingLineNumber(loc)
-                 << ": error: stage pragmas inside an if or a loop are not "
-                    "supported\n";
-  for (Stmt *stmt : info.jumps) {
-    SourceLocation loc = sm.getExpansionLoc(stmt->getBeginLoc());
-    std::string kind = isa<BreakStmt>(stmt)      ? "break"
-                       : isa<ContinueStmt>(stmt) ? "continue"
-                       : isa<ReturnStmt>(stmt)   ? "return"
-                                                 : "goto";
-    llvm::errs() << sm.getFilename(loc) << ":" << sm.getSpellingLineNumber(loc)
-                 << ": error: '" << kind
-                 << "' is not allowed in a proteas loop\n";
-  }
-  for (VarDecl *var : info.crossStageVars) {
-    SourceLocation loc = sm.getExpansionLoc(var->getLocation());
-    llvm::errs() << sm.getFilename(loc) << ":" << sm.getSpellingLineNumber(loc)
-                 << ": error: '" << var->getName()
-                 << "' is declared in one stage and used in another, declare "
-                    "it before the loop and add it to private(...)\n";
-  }
-  return info.nestedStagePragmas.empty() && info.jumps.empty() &&
-         info.crossStageVars.empty();
-}
+const Generators generatorsList[] = {
+    {"lbpp", generateLBPPFunc, generateLBPPChunkedFunc, generateLBPPSetupDecls,
+     generateLBPPSetupCode},
+    {"static", generateStaticFunc, generateStaticChunkedFunc,
+     generateStaticSetupDecls, generateStaticSetupCode},
+    {"psdswp", generatePSDSWPFuncs, generatePSDSWPChunkedFuncs,
+     generatePSDSWPSetupDecls, generatePSDSWPSetupCode},
+    {"urts", generateURTSFuncs, generateURTSChunkedFuncs,
+     generateURTSSetupDecls, generateURTSSetupCode},
+    {"pipelight", generatePipelightFuncs, generatePipelightChunkedFuncs,
+     generatePipelightSetupDecls, generatePipelightSetupCode},
+    {"pipelite", generatePipeliteFunc, generatePipeliteChunkedFunc,
+     generatePipeliteSetupDecls, generatePipeliteSetupCode},
+};
+} // namespace
 
-static bool noLocalThreads(const std::string &numThreads,
-                           FunctionDecl *function, const std::string &technique,
-                           const std::string &where) {
-  std::vector<std::string> names = localVarsIn(numThreads, function->getBody());
-  for (const std::string &name : names)
-    llvm::errs() << where << ": error: '" << name << "' is a local variable, "
-                 << technique << " can't use it in num_threads(...)\n";
-  return names.empty();
-}
-
-static bool allVarsFound(const std::vector<std::string> &names,
-                         const std::vector<VarDecl *> &vars,
-                         const std::string &where) {
-  bool found = true;
-  for (size_t i = 0; i < names.size(); i++) {
-    if (!vars[i]) {
-      llvm::errs() << where << ": error: '" << names[i]
-                   << "' is not used in the loop\n";
-      found = false;
-    }
+static const Generators *findGenerators(const std::string &name) {
+  for (const Generators &generators : generatorsList) {
+    if (generators.name == name)
+      return &generators;
   }
-  return found;
-}
-
-static bool notBoth(const std::vector<std::string> &sharedNames,
-                    const std::vector<std::string> &privateNames,
-                    const std::string &where) {
-  bool ok = true;
-  for (const std::string &name : sharedNames) {
-    if (std::find(privateNames.begin(), privateNames.end(), name) !=
-        privateNames.end()) {
-      llvm::errs() << where << ": error: '" << name
-                   << "' is both shared and private\n";
-      ok = false;
-    }
-  }
-  return ok;
+  return nullptr;
 }
 
 bool ProteasASTVisitor::VisitFunctionDecl(FunctionDecl *func) {
@@ -100,11 +62,18 @@ bool ProteasASTVisitor::VisitFunctionDecl(FunctionDecl *func) {
 }
 
 bool ProteasASTVisitor::VisitWhileStmt(WhileStmt *loop) {
-  std::vector<ProteasPragma> loopPragmas = pragmasAbove(loop->getBeginLoc());
+  std::vector<ProteasPragma> loopPragmas =
+      pragmaLinesAbove(loop->getBeginLoc());
   if (loopPragmas.empty())
     return true;
 
-  SourceManager &sm = theRewriter.getSourceMgr();
+  for (const FoundLoop &found : foundLoops) {
+    if (sm.isBeforeInTranslationUnit(found.loop->getBeginLoc(),
+                                     loop->getBeginLoc()) &&
+        sm.isBeforeInTranslationUnit(loop->getEndLoc(),
+                                     found.loop->getEndLoc()))
+      return true;
+  }
 
   for (size_t i = 0; i < pragmas.size(); i++) {
     if (!sm.isBeforeInTranslationUnit(pragmas[i].loc, loopPragmas[0].loc) &&
@@ -117,212 +86,94 @@ bool ProteasASTVisitor::VisitWhileStmt(WhileStmt *loop) {
 }
 
 void ProteasASTVisitor::transformLoops() {
-  const std::vector<std::string> techniques = {
-      "pipelite", "static", "pipelight", "lbpp", "psdswp", "urts"};
-
-  SourceManager &sm = theRewriter.getSourceMgr();
   for (const FoundLoop &found : foundLoops) {
     const std::string &technique = found.loopPragmas[0].technique;
-    if (std::find(techniques.begin(), techniques.end(), technique) ==
-        techniques.end()) {
-      SourceLocation loc = found.loop->getBeginLoc();
-      llvm::errs() << sm.getFilename(loc) << ":"
-                   << sm.getSpellingLineNumber(loc)
-                   << ": warning: unknown technique '" << technique
-                   << "', loop left unchanged\n";
+    if (!findTechnique(technique)) {
+      printWarning(sm, found.loop->getBeginLoc(),
+                   "unknown technique '" + technique +
+                       "', loop left unchanged");
     }
   }
 
-  for (const std::string &technique : techniques) {
+  for (const Technique &technique : techniques()) {
     for (const FoundLoop &found : foundLoops) {
-      if (found.loopPragmas[0].technique == technique) {
-        transformLoop(found);
+      if (found.loopPragmas[0].technique == technique.name) {
+        transformLoop(found, technique);
         loopId++;
       }
     }
   }
 }
 
-void ProteasASTVisitor::transformLoop(const FoundLoop &found) {
+void ProteasASTVisitor::transformLoop(const FoundLoop &found,
+                                      const Technique &technique) {
   WhileStmt *loop = found.loop;
-  const std::vector<ProteasPragma> &loopPragmas = found.loopPragmas;
-  SourceManager &sm = theRewriter.getSourceMgr();
-
-  SourceLocation loopStart = loop->getBeginLoc();
-  std::string where = sm.getFilename(loopStart).str() + ":" +
-                      std::to_string(sm.getSpellingLineNumber(loopStart));
-
   FunctionDecl *function = found.function;
-  auto *functionBody = cast<CompoundStmt>(function->getBody());
-  if (std::find(functionBody->body_begin(), functionBody->body_end(), loop) ==
-      functionBody->body_end()) {
-    llvm::errs() << where
-                 << ": error: the loop must be directly in the function body\n";
-    return;
-  }
 
+  SourceLocation firstPragma = found.loopPragmas[0].loc;
+  SourceLocation lineStart = sm.translateLineCol(
+      sm.getFileID(firstPragma), sm.getSpellingLineNumber(firstPragma), 1);
   CharSourceRange loopRange =
-      CharSourceRange::getTokenRange(loopPragmas[0].loc, loop->getEndLoc());
-  loopCode[loop] =
-      "\t" +
-      Lexer::getSourceText(loopRange, sm, theRewriter.getLangOpts()).str() +
-      "\n";
+      CharSourceRange::getTokenRange(lineStart, loop->getEndLoc());
+  loopCode[loop] = Lexer::getSourceText(loopRange, sm, langOpts).str() + "\n";
 
-  if (loopPragmas[0].technique != "lbpp" &&
-      loopPragmas[0].technique != "static" &&
-      loopPragmas[0].technique != "psdswp" &&
-      loopPragmas[0].technique != "urts" &&
-      loopPragmas[0].technique != "pipelight" &&
-      loopPragmas[0].technique != "pipelite") {
-    llvm::errs() << where << ": warning: technique '"
-                 << loopPragmas[0].technique
-                 << "' is not supported, loop left unchanged\n";
-    return;
-  }
-
-  ProteasLoop info = analyzeLoop(loop, loopPragmas, pragmas, sm);
-
-  bool loopBodyOK = bodyChecked(info, sm);
-  bool sharedOK = allVarsFound(info.sharedNames, info.sharedVars, where);
-  bool privateOK = allVarsFound(info.privateNames, info.privateVars, where);
-  bool bothOK = notBoth(info.sharedNames, info.privateNames, where);
-  bool threadsOK = clauseGiven(info.numThreads, "num_threads", where);
-  bool chunkOK = clauseGiven(info.chunkSize, "chunk_size", where);
-  bool bodyOK = isa<CompoundStmt>(loop->getBody());
-  bool psdswpOK = true;
-  bool urtsOK = true;
-  bool pipeliteOK = true;
-  bool localThreadsOK = true;
-
-  if (loopPragmas[0].technique == "psdswp" ||
-      loopPragmas[0].technique == "urts")
-    localThreadsOK = noLocalThreads(info.numThreads, function,
-                                    loopPragmas[0].technique, where);
-
-  if (loopPragmas[0].technique == "psdswp") {
-    bool queueOK = clauseGiven(info.queueSize, "queue_size", where);
-    bool stageCountOK = info.stages.size() > 1;
-    psdswpOK = queueOK && stageCountOK;
-    if (!stageCountOK)
-      llvm::errs() << where
-                   << ": error: psdswp needs at least one stage pragma\n";
-  }
-
-  if (loopPragmas[0].technique == "urts") {
-    bool bufferOK = clauseGiven(info.bufferSize, "buffer_size", where);
-    urtsOK = bufferOK;
-  }
-
-  if (loopPragmas[0].technique == "pipelite") {
-    bool throttlingOK = clauseGiven(info.throttling, "throttling", where);
-    pipeliteOK = throttlingOK;
-  }
-
-  if (!bodyOK)
-    llvm::errs() << where << ": error: the loop body must be a { } block\n";
-
-  if (!loopBodyOK || !sharedOK || !privateOK || !bothOK || !threadsOK ||
-      !chunkOK || !psdswpOK || !urtsOK || !pipeliteOK || !bodyOK ||
-      !localThreadsOK)
+  ProteasLoop info =
+      analyzeLoop(loop, found.loopPragmas, pragmas, technique, sm);
+  if (!loopPassesChecks(loop, function, found.loopPragmas, info, technique, sm))
     return;
 
   ASTContext &context = function->getASTContext();
-  codeBefore[function] += generateDataStructs(info, loopId, context);
-  if (loopPragmas[0].technique == "pipelite") {
-    codeBefore[function] += generatePipeliteFunc(info, loopId, context);
-    codeBefore[function] += generatePipeliteChunkedFunc(info, loopId, context);
-    setupDecls[function] += generatePipeliteSetupDecls(info, loopId);
-    loopCode[loop] = generatePipeliteSetupCode(info, loopId);
-    headers.insert("#include <pipelite.h>");
-    return;
-  }
-  if (loopPragmas[0].technique == "pipelight") {
-    codeBefore[function] += generatePipelightFuncs(info, loopId, context);
-    codeBefore[function] +=
-        generatePipelightChunkedFuncs(info, loopId, context);
-    setupDecls[function] += generatePipelightSetupDecls(info, loopId);
-    loopCode[loop] = generatePipelightSetupCode(info, loopId);
-    headers.insert("#include <pipelight.h>");
-    return;
-  }
-  if (loopPragmas[0].technique == "urts") {
-    codeBefore[function] += generateURTSFuncs(info, loopId, context);
-    codeBefore[function] += generateURTSChunkedFuncs(info, loopId, context);
-    setupDecls[function] += generateURTSSetupDecls(info, loopId);
-    loopCode[loop] = generateURTSSetupCode(info, loopId);
-    headers.insert("#include <urts.h>");
-    return;
-  }
-  if (loopPragmas[0].technique == "psdswp") {
-    codeBefore[function] += generatePSDSWPFuncs(info, loopId, context);
-    codeBefore[function] += generatePSDSWPChunkedFuncs(info, loopId, context);
-    setupDecls[function] += generatePSDSWPSetupDecls(info, loopId);
-    loopCode[loop] = generatePSDSWPSetupCode(info, loopId);
-    headers.insert("#include <psdswp.h>");
-    return;
-  }
-  if (loopPragmas[0].technique == "static") {
-    codeBefore[function] += generateStaticFunc(info, loopId, context);
-    codeBefore[function] += generateStaticChunkedFunc(info, loopId, context);
-    setupDecls[function] += generateStaticSetupDecls(info, loopId);
-    loopCode[loop] = generateStaticSetupCode(info, loopId);
-    headers.insert("#include <static.h>");
-    return;
-  }
-
-  codeBefore[function] += generateLBPPFunc(info, loopId, context);
-  codeBefore[function] += generateLBPPChunkedFunc(info, loopId, context);
-  setupDecls[function] += generateLBPPSetupDecls(info, loopId);
-  loopCode[loop] = generateLBPPSetupCode(info, loopId);
-  headers.insert("#include <lbpp.h>");
+  const Generators *generators = findGenerators(technique.name);
+  loopStructsAndFuncs[function] +=
+      generateDataStructs(info, loopId, context) +
+      generators->funcs(info, loopId, context) +
+      generators->chunkedFuncs(info, loopId, context);
+  loopSetupDecls[function] += generators->setupDecls(info, loopId);
+  loopCode[loop] = generators->setupCode(info, loopId);
+  headers.insert("#include <" + technique.name + ".h>");
 }
 
 std::string ProteasASTVisitor::printFunction(FunctionDecl *func,
                                              ASTContext &context) {
-  SourceManager &sm = theRewriter.getSourceMgr();
   auto *body = cast<CompoundStmt>(func->getBody());
 
   CharSourceRange headerRange =
       CharSourceRange::getCharRange(func->getBeginLoc(), body->getLBracLoc());
   std::string code =
-      Lexer::getSourceText(headerRange, sm, theRewriter.getLangOpts())
-          .rtrim()
-          .str() +
-      "\n{\n";
-  if (setupDecls.count(func))
-    code += setupDecls[func] + "\n";
+      Lexer::getSourceText(headerRange, sm, langOpts).rtrim().str() + "\n{\n";
+  if (loopSetupDecls.count(func))
+    code += loopSetupDecls[func] + "\n";
 
   ProteasLoop noRenames;
-  std::vector<std::string> parts;
-  std::vector<Stmt *> group;
+  std::vector<std::string> bodyPieces;
+  std::vector<Stmt *> plainStmts;
   for (Stmt *stmt : body->body()) {
     auto *loop = dyn_cast<WhileStmt>(stmt);
     if (loop && loopCode.count(loop)) {
-      if (!group.empty())
-        parts.push_back(stmtLines(group, 0, "\t", noRenames, "", context));
-      group.clear();
-      parts.push_back(loopCode[loop]);
+      if (!plainStmts.empty())
+        bodyPieces.push_back(
+            printStmts(plainStmts, "\t", noRenames, "", context));
+      plainStmts.clear();
+      bodyPieces.push_back(loopCode[loop]);
     } else {
-      group.push_back(stmt);
+      plainStmts.push_back(stmt);
     }
   }
-  if (!group.empty())
-    parts.push_back(stmtLines(group, 0, "\t", noRenames, "", context));
+  if (!plainStmts.empty())
+    bodyPieces.push_back(printStmts(plainStmts, "\t", noRenames, "", context));
 
-  for (size_t i = 0; i < parts.size(); i++) {
+  for (size_t i = 0; i < bodyPieces.size(); i++) {
     if (i > 0)
       code += "\n";
-    code += parts[i];
+    code += bodyPieces[i];
   }
   return code + "}\n";
 }
 
 std::string ProteasASTVisitor::printFile(ASTContext &context) {
-  SourceManager &sm = theRewriter.getSourceMgr();
-  const LangOptions &langOpts = theRewriter.getLangOpts();
   std::string code;
 
-  if (!codeBefore.empty()) {
+  if (!headers.empty()) {
     code += "#ifdef PROTEAS_CPU_AFFINITIES\n"
             "#ifndef __cplusplus\n"
             "#define _GNU_SOURCE\n"
@@ -334,69 +185,70 @@ std::string ProteasASTVisitor::printFile(ASTContext &context) {
             "#include <stdio.h>\n"
             "#include <stdlib.h>\n"
             "#include <unistd.h>\n";
-    if (std::find(includes.begin(), includes.end(),
-                  "#include <proteas_rts.h>") == includes.end())
+    if (!contains(includes, "#include <proteas_rts.h>"))
       code += "#include <proteas_rts.h>\n";
     for (const std::string &header : headers) {
-      if (std::find(includes.begin(), includes.end(), header) == includes.end())
+      if (!contains(includes, header))
         code += header + "\n";
     }
   }
   for (const std::string &include : includes)
     code += include + "\n";
 
-  std::vector<std::string> parts;
-  bool lastWasDecl = false;
-  SourceLocation lastBegin, lastEnd;
+  std::vector<std::string> filePieces;
+  bool prevIsDecl = false;
+  SourceLocation prevDeclBegin, prevDeclEnd;
   size_t nextDefine = 0;
   for (Decl *decl : context.getTranslationUnitDecl()->decls()) {
-    SourceLocation begin = sm.getExpansionLoc(decl->getBeginLoc());
-    if (decl->isImplicit() || !sm.isWrittenInMainFile(begin))
+    SourceLocation declBegin = sm.getExpansionLoc(decl->getBeginLoc());
+    if (decl->isImplicit() || !sm.isWrittenInMainFile(declBegin))
       continue;
 
     while (nextDefine < defines.size() &&
-           sm.isBeforeInTranslationUnit(defines[nextDefine].loc, begin)) {
-      parts.push_back(defines[nextDefine].text + "\n");
+           sm.isBeforeInTranslationUnit(defines[nextDefine].loc, declBegin)) {
+      filePieces.push_back(defines[nextDefine].text + "\n");
       nextDefine++;
-      lastWasDecl = false;
+      prevIsDecl = false;
     }
 
     auto *func = dyn_cast<FunctionDecl>(decl);
     if (func && func->doesThisDeclarationHaveABody()) {
-      parts.push_back(codeBefore[func] + printFunction(func, context));
-      lastWasDecl = false;
+      filePieces.push_back(loopStructsAndFuncs[func] +
+                           printFunction(func, context));
+      prevIsDecl = false;
       continue;
     }
 
-    SourceLocation end = sm.getExpansionLoc(decl->getEndLoc());
-    bool overlaps =
-        lastWasDecl && !sm.isBeforeInTranslationUnit(lastEnd, begin);
-    if (overlaps) {
-      if (sm.isBeforeInTranslationUnit(lastBegin, begin))
-        begin = lastBegin;
-      if (sm.isBeforeInTranslationUnit(end, lastEnd))
-        end = lastEnd;
+    SourceLocation declEnd = sm.getExpansionLoc(decl->getEndLoc());
+    bool overlapsPrev =
+        prevIsDecl && !sm.isBeforeInTranslationUnit(prevDeclEnd, declBegin);
+    if (overlapsPrev) {
+      if (sm.isBeforeInTranslationUnit(prevDeclBegin, declBegin))
+        declBegin = prevDeclBegin;
+      if (sm.isBeforeInTranslationUnit(declEnd, prevDeclEnd))
+        declEnd = prevDeclEnd;
     }
-    CharSourceRange range = CharSourceRange::getTokenRange(begin, end);
-    std::string text = Lexer::getSourceText(range, sm, langOpts).str() + ";\n";
-    if (overlaps)
-      parts.back() = text;
+    CharSourceRange range = CharSourceRange::getTokenRange(declBegin, declEnd);
+    std::string declText =
+        Lexer::getSourceText(range, sm, langOpts).str() + ";\n";
+    if (overlapsPrev)
+      filePieces.back() = declText;
     else
-      parts.push_back(text);
-    lastWasDecl = true;
-    lastBegin = begin;
-    lastEnd = end;
+      filePieces.push_back(declText);
+    prevIsDecl = true;
+    prevDeclBegin = declBegin;
+    prevDeclEnd = declEnd;
   }
   for (; nextDefine < defines.size(); nextDefine++)
-    parts.push_back(defines[nextDefine].text + "\n");
+    filePieces.push_back(defines[nextDefine].text + "\n");
 
-  for (size_t i = 0; i < parts.size(); i++)
-    code += "\n" + parts[i];
+  for (size_t i = 0; i < filePieces.size(); i++)
+    code += "\n" + filePieces[i];
   return code;
 }
 
-std::vector<ProteasPragma> ProteasASTVisitor::pragmasAbove(SourceLocation loc) {
-  SourceManager &sm = theRewriter.getSourceMgr();
+std::vector<ProteasPragma>
+ProteasASTVisitor::pragmaLinesAbove(SourceLocation loc) {
   FileID file = sm.getFileID(loc);
   unsigned line = sm.getSpellingLineNumber(loc);
 
@@ -417,13 +269,10 @@ std::vector<ProteasPragma> ProteasASTVisitor::pragmasAbove(SourceLocation loc) {
 }
 
 void ProteasASTVisitor::warnUnusedPragmas() {
-  SourceManager &sm = theRewriter.getSourceMgr();
   for (size_t i = 0; i < pragmas.size(); i++) {
     if (usedPragmas.count(i))
       continue;
-    SourceLocation loc = pragmas[i].loc;
-    llvm::errs() << sm.getFilename(loc) << ":" << sm.getSpellingLineNumber(loc)
-                 << ": warning: no while loop found after the pragma, "
-                    "pragma ignored\n";
+    printWarning(sm, pragmas[i].loc,
+                 "no while loop found after the pragma, pragma ignored");
   }
 }

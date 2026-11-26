@@ -1,4 +1,5 @@
 #include "ASTVisitor.h"
+#include "Messages.h"
 #include "PragmaProteas.h"
 
 #include "clang/AST/ASTContext.h"
@@ -74,9 +75,9 @@ private:
   void warnNotCopied(SourceLocation loc) {
     if (!sm.isWrittenInMainFile(loc))
       return;
-    llvm::errs() << sm.getFilename(loc) << ":" << sm.getSpellingLineNumber(loc)
-                 << ": warning: #if, #ifdef and #ifndef are not copied to the "
-                    "output, only the code that is compiled is kept\n";
+    printWarning(sm, loc,
+                 "#if, #ifdef and #ifndef are not copied to the output, only "
+                 "the code that is compiled is kept");
   }
 
   std::vector<std::string> &includes;
@@ -87,11 +88,11 @@ private:
 
 class ProteasASTConsumer : public ASTConsumer {
 public:
-  ProteasASTConsumer(Rewriter &rewriter,
+  ProteasASTConsumer(SourceManager &sm, const LangOptions &langOpts,
                      const std::vector<ProteasPragma> &pragmas,
                      const std::vector<std::string> &includes,
                      const std::vector<DefineLine> &defines)
-      : visitor(rewriter, pragmas, includes, defines) {}
+      : visitor(sm, langOpts, pragmas, includes, defines) {}
 
   bool HandleTopLevelDecl(DeclGroupRef declGroup) override {
     for (Decl *decl : declGroup)
@@ -120,13 +121,11 @@ public:
 
   std::unique_ptr<ASTConsumer> CreateASTConsumer(CompilerInstance &ci,
                                                  StringRef /*file*/) override {
-    theRewriter.setSourceMgr(ci.getSourceManager(), ci.getLangOpts());
-    return std::make_unique<ProteasASTConsumer>(theRewriter, pragmas, includes,
-                                                defines);
+    return std::make_unique<ProteasASTConsumer>(
+        ci.getSourceManager(), ci.getLangOpts(), pragmas, includes, defines);
   }
 
 private:
-  Rewriter theRewriter;
   std::vector<ProteasPragma> pragmas;
   std::vector<std::string> includes;
   std::vector<DefineLine> defines;

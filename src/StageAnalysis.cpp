@@ -1,5 +1,6 @@
 #include "StageAnalysis.h"
 #include "PragmaProteas.h"
+#include "Techniques.h"
 
 #include "clang/AST/Decl.h"
 #include "clang/AST/Expr.h"
@@ -12,13 +13,6 @@
 #include <cctype>
 
 using namespace clang;
-
-static SourceLocation fileLoc(Stmt *stmt, SourceManager &sm) {
-  SourceLocation loc = stmt->getBeginLoc();
-  if (loc.isMacroID())
-    loc = sm.getExpansionLoc(loc);
-  return loc;
-}
 
 namespace {
 
@@ -106,26 +100,12 @@ static VarDecl *findVar(const std::vector<VarDecl *> &vars,
   return nullptr;
 }
 
-static bool contains(const std::vector<VarDecl *> &vars, VarDecl *var) {
+bool contains(const std::vector<VarDecl *> &vars, VarDecl *var) {
   return std::find(vars.begin(), vars.end(), var) != vars.end();
 }
 
-static std::string stageBefore(SourceLocation from, SourceLocation to,
-                               const std::vector<ProteasPragma> &pragmas,
-                               SourceManager &sm) {
-  std::string stage;
-
-  for (const ProteasPragma &pragma : pragmas) {
-    if (!sm.isBeforeInTranslationUnit(from, pragma.loc) ||
-        !sm.isBeforeInTranslationUnit(pragma.loc, to))
-      continue;
-
-    for (const ProteasClause &clause : pragma.clauses) {
-      if (isStageClause(pragma.technique, clause.name))
-        stage = clause.name;
-    }
-  }
-  return stage;
+bool contains(const std::vector<std::string> &list, const std::string &item) {
+  return std::find(list.begin(), list.end(), item) != list.end();
 }
 
 std::vector<std::string> localVarsIn(const std::string &text, Stmt *body) {
@@ -140,19 +120,15 @@ std::vector<std::string> localVarsIn(const std::string &text, Stmt *body) {
       continue;
     }
     if (!name.empty() && !isdigit(name[0]) && findVar(declared.vars, name) &&
-        std::find(result.begin(), result.end(), name) == result.end())
+        !contains(result, name))
       result.push_back(name);
     name.clear();
   }
   return result;
 }
 
-ProteasLoop analyzeLoop(WhileStmt *loop,
-                        const std::vector<ProteasPragma> &loopPragmas,
-                        const std::vector<ProteasPragma> &pragmas,
-                        SourceManager &sm) {
-  ProteasLoop result;
-
+static void readClauses(const std::vector<ProteasPragma> &loopPragmas,
+                        ProteasLoop &result) {
   for (const ProteasPragma &pragma : loopPragmas) {
     for (const ProteasClause &clause : pragma.clauses) {
       if (clause.name == "num_threads" && !clause.args.empty()) {
@@ -174,86 +150,105 @@ ProteasLoop analyzeLoop(WhileStmt *loop,
       }
     }
   }
+}
 
-  VarUseCollector collector;
-  collector.TraverseStmt(loop);
-  for (const std::string &name : result.sharedNames)
-    result.sharedVars.push_back(findVar(collector.vars, name));
-  for (const std::string &name : result.privateNames)
-    result.privateVars.push_back(findVar(collector.vars, name));
+static void keepOnlyUsedVarNames(std::vector<std::string> &names,
+                                 std::vector<VarDecl *> &vars,
+                                 std::vector<std::string> &unused,
+                                 const std::vector<VarDecl *> &used) {
+  std::vector<std::string> kept;
+  for (const std::string &name : names) {
+    VarDecl *var = findVar(used, name);
+    if (var) {
+      kept.push_back(name);
+      vars.push_back(var);
+    } else {
+      unused.push_back(name);
+    }
+  }
+  names = kept;
+}
 
-  Stage condition;
-  condition.type = StageType::Sequential;
-  condition.stmts.push_back(loop->getCond());
-  result.stages.push_back(condition);
+static void findVariables(WhileStmt *loop, ProteasLoop &result) {
+  VarUseCollector used;
+  used.TraverseStmt(loop);
+  keepOnlyUsedVarNames(result.sharedNames, result.sharedVars,
+                       result.unusedShared, used.vars);
+  keepOnlyUsedVarNames(result.privateNames, result.privateVars,
+                       result.unusedPrivate, used.vars);
 
-  auto *compound = dyn_cast<CompoundStmt>(loop->getBody());
-  if (!compound)
-    return result;
+  VarDeclCollector declared;
+  declared.TraverseStmt(loop);
+  for (VarDecl *var : used.vars) {
+    if (var->isLocalVarDeclOrParm() && !contains(declared.vars, var) &&
+        !contains(result.sharedVars, var) &&
+        !contains(result.privateVars, var) &&
+        !contains(result.unlistedVars, var))
+      result.unlistedVars.push_back(var);
+  }
+}
 
-  result.loopBody = compound;
-
+static void findStagePragmas(CompoundStmt *body,
+                             const std::vector<ProteasPragma> &pragmas,
+                             const Technique &technique, SourceManager &sm,
+                             ProteasLoop &result) {
   for (const ProteasPragma &pragma : pragmas) {
-    if (!sm.isBeforeInTranslationUnit(compound->getLBracLoc(), pragma.loc) ||
-        !sm.isBeforeInTranslationUnit(pragma.loc, compound->getRBracLoc()))
+    if (!sm.isBeforeInTranslationUnit(body->getLBracLoc(), pragma.loc) ||
+        !sm.isBeforeInTranslationUnit(pragma.loc, body->getRBracLoc()))
       continue;
-
+    if (pragma.technique != technique.name) {
+      result.otherPragmas.push_back(pragma);
+      continue;
+    }
     for (const ProteasClause &clause : pragma.clauses) {
-      if (!isStageClause(pragma.technique, clause.name))
+      if (clause.name != technique.sequential &&
+          clause.name != technique.parallel)
         continue;
-
       StagePragma stagePragma;
       stagePragma.loc = pragma.loc;
-      if (clause.name == "dependent" || clause.name == "sequential")
-        stagePragma.type = StageType::Sequential;
-      else
-        stagePragma.type = StageType::Parallel;
+      stagePragma.type = clause.name == technique.sequential
+                             ? StageType::Sequential
+                             : StageType::Parallel;
       if (!clause.args.empty())
         stagePragma.argument = clause.args[0];
       result.stagePragmas.push_back(stagePragma);
     }
   }
-  SourceLocation prev = compound->getLBracLoc();
-  for (Stmt *stmt : compound->body()) {
-    SourceLocation loc = fileLoc(stmt, sm);
-    std::string type = stageBefore(prev, loc, pragmas, sm);
+}
 
-    if (!type.empty()) {
+static void splitStages(CompoundStmt *body, SourceManager &sm,
+                        ProteasLoop &result) {
+  SourceLocation prev = body->getLBracLoc();
+  for (Stmt *stmt : body->body()) {
+    SourceLocation loc = sm.getExpansionLoc(stmt->getBeginLoc());
+    const StagePragma *before = nullptr;
+    for (const StagePragma &pragma : result.stagePragmas) {
+      if (sm.isBeforeInTranslationUnit(prev, pragma.loc) &&
+          sm.isBeforeInTranslationUnit(pragma.loc, loc))
+        before = &pragma;
+    }
+    if (before) {
       Stage stage;
-      stage.type = (type == "parallel" || type == "independent")
-                       ? StageType::Parallel
-                       : StageType::Sequential;
+      stage.type = before->type;
       result.stages.push_back(stage);
     }
     result.stages.back().stmts.push_back(stmt);
     prev = loc;
   }
+}
 
-  for (const ProteasPragma &pragma : pragmas) {
-    bool stagePragma = false;
-    for (const ProteasClause &clause : pragma.clauses)
-      stagePragma = stagePragma || isStageClause(pragma.technique, clause.name);
-    if (!stagePragma)
-      continue;
-    for (Stmt *stmt : compound->body()) {
-      SourceLocation begin = fileLoc(stmt, sm);
-      SourceLocation end = sm.getExpansionLoc(stmt->getEndLoc());
-      if (sm.isBeforeInTranslationUnit(begin, pragma.loc) &&
-          sm.isBeforeInTranslationUnit(pragma.loc, end) &&
-          pragma.technique != "static" && pragma.technique != "pipelite")
-        result.nestedStagePragmas.push_back(pragma.loc);
-    }
-  }
-
+static void findJumps(CompoundStmt *body, ProteasLoop &result) {
   JumpCollector jumps;
-  jumps.TraverseStmt(compound);
+  jumps.TraverseStmt(body);
   result.jumps = jumps.jumps;
   for (GotoStmt *jump : jumps.gotos) {
     if (std::find(jumps.labels.begin(), jumps.labels.end(), jump->getLabel()) ==
         jumps.labels.end())
       result.jumps.push_back(jump);
   }
+}
 
+static void findCrossStageVars(ProteasLoop &result) {
   for (size_t i = 0; i < result.stages.size(); i++) {
     VarDeclCollector declared;
     for (Stmt *stmt : result.stages[i].stmts)
@@ -271,6 +266,60 @@ ProteasLoop analyzeLoop(WhileStmt *loop,
       }
     }
   }
+}
 
+static void setDefaults(const Technique &technique, ProteasLoop &result) {
+  if (result.chunkSize.empty())
+    result.chunkSize = "1";
+  if (!result.numThreads.empty())
+    return;
+
+  std::string cores = "sysconf(_SC_NPROCESSORS_ONLN)";
+  if (!technique.stageThreads) {
+    result.numThreads = cores;
+    return;
+  }
+
+  int sequential = 0;
+  int parallel = 0;
+  for (const Stage &stage : result.stages) {
+    if (stage.type == StageType::Parallel)
+      parallel++;
+    else
+      sequential++;
+  }
+  if (parallel == 0) {
+    result.numThreads = "1";
+    return;
+  }
+  std::string perStage = cores + " - " + std::to_string(sequential);
+  if (parallel > 1)
+    perStage = "(" + perStage + ") / " + std::to_string(parallel);
+  result.numThreads = "(" + cores +
+                      " >= " + std::to_string(sequential + parallel) + " ? " +
+                      perStage + " : 1)";
+}
+
+ProteasLoop analyzeLoop(WhileStmt *loop,
+                        const std::vector<ProteasPragma> &loopPragmas,
+                        const std::vector<ProteasPragma> &pragmas,
+                        const Technique &technique, SourceManager &sm) {
+  ProteasLoop result;
+  readClauses(loopPragmas, result);
+  findVariables(loop, result);
+
+  result.condition = loop->getCond();
+  result.stages.push_back(Stage());
+
+  auto *body = dyn_cast<CompoundStmt>(loop->getBody());
+  if (!body)
+    return result;
+  result.loopBody = body;
+
+  findStagePragmas(body, pragmas, technique, sm, result);
+  splitStages(body, sm, result);
+  findJumps(body, result);
+  findCrossStageVars(result);
+  setDefaults(technique, result);
   return result;
 }
