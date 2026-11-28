@@ -174,3 +174,7 @@ How the code works, file by file: [docs/code.md](docs/code.md)
 - The loop body can't leave the loop with `break`, `continue`, `return` or a
   `goto`. Inside a loop or `switch` of the body they are fine.
 - Comments, `#if`, `#ifdef` and `#ifndef` are not copied to the output.
+
+## License
+
+Apache License 2.0, see [LICENSE](LICENSE).
